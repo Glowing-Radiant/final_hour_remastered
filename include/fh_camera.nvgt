@@ -1,0 +1,205 @@
+/* fh_camera.nvgt - what the player hears from where they stand.
+ *
+ * Ported from final-hour-client-public/libs/camera.py. The camera follows the
+ * player and is responsible for everything that depends on where the listener is
+ * rather than on the rules of the game: the audio listener itself, entering and
+ * leaving ambience and music regions, switching reverb, announcing zones, and
+ * the sonar.
+ */
+
+#include "fh_math.nvgt"
+#include "fh_map.nvgt"
+#include "fh_audio.nvgt"
+#include "fh_entity.nvgt"
+#include "speech.nvgt"
+
+/* Set by whichever camera is currently following the player, so that the player
+ * can notify it without knowing what it is. */
+fh_camera@ fh_active_camera = null;
+
+void fh_camera_viewpoint_changed() {
+	if (@fh_active_camera != null) fh_active_camera.update();
+}
+
+class fh_camera {
+	world_map@ map;
+	sound_manager@ audio;
+	fh_entity@ focus;
+	bool sonar = false;
+	bool announce_zones = true;
+
+	private string current_zone;
+	private map_reverb@ current_reverb;
+	/* Last thing the sonar reported in each direction, so it only speaks up when
+	 * something changes. */
+	private string last_east, last_north, last_west;
+	private timer sonar_clock;
+
+	void configure(world_map@ map, sound_manager@ audio) {
+		@this.map = map;
+		@this.audio = audio;
+		current_zone = "";
+		@current_reverb = null;
+		last_east = "";
+		last_north = "";
+		last_west = "";
+	}
+
+	void set_focus(fh_entity@ target) {
+		@focus = target;
+		@fh_active_camera = this;
+		@fh_on_viewpoint_changed = fh_camera_viewpoint_changed;
+		if (@focus == null) return;
+		// Start the map's world sounds and settle the listener before the first
+		// frame, so nothing fades in late.
+		start_map_sources();
+		update(true);
+	}
+
+	/* Starts the always-on sounds a map declares: positional sound sources and
+	 * point pannables. Ambience and music regions come and go instead. */
+	void start_map_sources() {
+		if (@map == null or @audio == null) return;
+		for (uint i = 0; i < map.sources.length(); i++) {
+			map_soundzone@ s = map.sources[i];
+			if (@s.handle != null) continue;
+			@s.handle = audio.play_box(s.sound, s.area.minx, s.area.maxx, s.area.miny, s.area.maxy, s.area.minz, s.area.maxz, true, s.volume, s.category);
+			s.active = @s.handle != null;
+		}
+		for (uint i = 0; i < map.pannables.length(); i++) {
+			map_pannable@ p = map.pannables[i];
+			if (@p.handle != null) continue;
+			@p.handle = audio.play_3d(p.sound, p.position.x, p.position.y, p.position.z, true, p.volume, CAT_AMBIENCE);
+		}
+	}
+
+	void stop_map_sources() {
+		if (@map == null) return;
+		for (uint i = 0; i < map.sources.length(); i++) {
+			if (@map.sources[i].handle == null) continue;
+			map.sources[i].handle.destroy();
+			@map.sources[i].handle = null;
+			map.sources[i].active = false;
+		}
+		for (uint i = 0; i < map.pannables.length(); i++) {
+			if (@map.pannables[i].handle == null) continue;
+			map.pannables[i].handle.destroy();
+			@map.pannables[i].handle = null;
+		}
+		stop_zone_sounds(map.ambiences);
+		stop_zone_sounds(map.musics);
+	}
+
+	private void stop_zone_sounds(map_soundzone@[]@ list) {
+		for (uint i = 0; i < list.length(); i++) {
+			if (@list[i].handle == null) continue;
+			list[i].handle.destroy();
+			@list[i].handle = null;
+			list[i].active = false;
+		}
+	}
+
+	/* Called whenever the player moves or turns. */
+	void update(bool force = false) {
+		if (@focus == null or @audio == null) return;
+		audio.set_listener(focus.x, focus.y, focus.z, focus.hfacing, focus.vfacing);
+		if (@map == null) return;
+		update_reverb();
+		update_zone();
+		update_region_sounds(map.ambiences);
+		update_region_sounds(map.musics);
+		if (sonar) scan();
+	}
+
+	private void update_reverb() {
+		map_reverb@ r = map.get_reverb_at(focus.x, focus.y, focus.z);
+		if (@r == @current_reverb) return;
+		@current_reverb = r;
+		if (@r == null) audio.set_reverb(0, 0, 0, 0);
+		else audio.set_reverb(r.decay_time, r.density, r.diffusion, r.gain);
+	}
+
+	private void update_zone() {
+		string zone = map.get_zone_at(focus.x, focus.y, focus.z);
+		if (zone == current_zone) return;
+		current_zone = zone;
+		if (announce_zones and !zone.is_empty()) speak(zone);
+	}
+
+	/* Starts a region's sound when the player walks in and stops it when they
+	 * walk out. */
+	private void update_region_sounds(map_soundzone@[]@ list) {
+		for (uint i = 0; i < list.length(); i++) {
+			map_soundzone@ s = list[i];
+			bool inside = s.area.contains(focus.x, focus.y, focus.z);
+			if (inside and !s.active) {
+				s.active = true;
+				if (@s.handle == null) @s.handle = audio.stream_direct(s.sound, s.volume, s.category, true);
+				else s.handle.handle.play_looped();
+			} else if (!inside and s.active) {
+				s.active = false;
+				if (@s.handle != null) {
+					s.handle.destroy();
+					@s.handle = null;
+				}
+			}
+		}
+	}
+
+	string get_zone() const property {
+		return current_zone;
+	}
+
+	/* --- the sonar ------------------------------------------------------ */
+
+	/* Feels ahead, to the left and to the right, reporting walls, drops and open
+	 * space. The original staggers the three scans by a few milliseconds so they
+	 * do not all land on top of each other. */
+	private void scan() {
+		if (sonar_clock.elapsed < 60) return;
+		sonar_clock.restart();
+		last_east = scan_direction(focus.hfacing + 90, last_east);
+		last_north = scan_direction(focus.hfacing, last_north);
+		last_west = scan_direction(focus.hfacing - 90, last_west);
+	}
+
+	private string scan_direction(double heading, const string&in previous) {
+		vector at(float(focus.x), float(focus.y), float(focus.z));
+		string result = "opening";
+		for (int i = 0; i < 10; i++) {
+			at = fh_move(at.x, at.y, at.z, wrap_angle(heading));
+			if (!map.in_bounds(at.x, at.y, at.z)) {
+				result = "";
+				break;
+			}
+			string tile = map.get_tile_at(at.x, at.y, at.z);
+			if (tile.is_empty() or tile == TILE_AIR) {
+				result = "air";
+				break;
+			}
+			if (tile.starts_with("wall")) {
+				result = "wall";
+				break;
+			}
+		}
+		if (result == previous or result.is_empty()) return result;
+		string cue = result == "air" ? "camera/air.ogg" : (result == "wall" ? "camera/wall.ogg" : "camera/opening.ogg");
+		audio.play_3d(cue, at.x, at.y, at.z, false, 100, CAT_UI);
+		return result;
+	}
+
+	/* Detaches this camera, so that a player left over from a finished match can
+	 * no longer drive it. */
+	void release() {
+		if (@fh_active_camera == @this) {
+			@fh_active_camera = null;
+			@fh_on_viewpoint_changed = null;
+		}
+	}
+
+	void reset_sonar_memory() {
+		last_east = "";
+		last_north = "";
+		last_west = "";
+	}
+}

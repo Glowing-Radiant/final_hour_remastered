@@ -1,0 +1,89 @@
+#include "fh_math.nvgt"
+#include "fh_audio.nvgt"
+#include "fh_map.nvgt"
+#include "fh_map_loader.nvgt"
+#include "fh_objects.nvgt"
+#include "fh_weapons.nvgt"
+#include "fh_entity.nvgt"
+#include "fh_astar.nvgt"
+#include "fh_zombie.nvgt"
+#include "fh_game.nvgt"
+#include "fh_camera.nvgt"
+#include "fh_buffer.nvgt"
+sound_manager audio;
+weapon_library weapons;
+buffer_set buffers;
+void main() {
+	// Tests live in tests/, but the game's data, maps and weapon definitions are
+	// addressed relative to the project root, so step up if we started below it.
+	if (!directory_exists("data")) chdir("..");
+	show_window("shoot test");
+	audio.init(false);
+	audio.set_category_volume(CAT_MUSIC, 0);
+	weapons.load_all(audio);
+	map_loader loader;
+	world_map@ map = loader.load("maps/offline.map", audio);
+	fh_player player;
+	player.configure(map, audio, "you");
+	fh_game game;
+	game.configure(map, audio, weapons, player, buffers);
+	game.start();
+	player.move(0, -8, 0, false);
+	// Drop test zombies at known spots and shoot at each in turn.
+	double[] tx = { 0, 4, -4, 0, 3, 0 };
+	double[] ty = { -4, -8, -8, -12, -5, -8 };
+	string[] label = { "4 north", "4 east", "4 west", "4 south", "diagonal NE", "same cell" };
+	for (uint c = 0; c < tx.length(); c++) {
+		game.zombies.resize(0);
+		fh_zombie z;
+		z.configure(map, audio, "target");
+		@z.game = game;
+		z.setup(tx[c], ty[c], 0, 100000, 30);
+		game.zombies.insert_last(z);
+		double angle = calculate_angle(player.x, player.y, tx[c], ty[c]);
+		player.face(angle, 0, 0);
+		double before = z.hp;
+		fh_weapon@ w = player.active_weapon;
+		w.fire_clock.force(100000);
+		w.ammo = w.max_ammo;
+		game.fire(false);
+		println(label[c] + ": angle=" + int(angle) + " target at " + int(tx[c]) + "," + int(ty[c]) + " hp " + int(before) + " -> " + int(z.hp) + (z.hp < before ? "  HIT" : "  miss"));
+	}
+	// Now sweep: zombie due north at increasing distances.
+	println("--- distance sweep, due north ---");
+	for (int d = 1; d <= 12; d++) {
+		game.zombies.resize(0);
+		fh_zombie z;
+		z.configure(map, audio, "target");
+		@z.game = game;
+		z.setup(0, -8 + d, 0, 100000, 30);
+		game.zombies.insert_last(z);
+		player.face(0, 0, 0);
+		fh_weapon@ w = player.active_weapon;
+		w.fire_clock.force(100000);
+		w.ammo = w.max_ammo;
+		double before = z.hp;
+		game.fire(false);
+		println("  distance " + d + ": " + (z.hp < before ? "HIT" : "miss"));
+	}
+	println("--- angle sweep at distance 5 ---");
+	for (int a = 0; a < 360; a += 15) {
+		vector at = fh_move(0, -8, 0, a, 0, 5);
+		int gx = fh_trunc(at.x), gy = fh_trunc(at.y);
+		if (map.is_unwalkable_cell(gx, gy, 0)) { println("  " + a + " degrees: target cell is solid, skipped"); continue; }
+		game.zombies.resize(0);
+		fh_zombie z;
+		z.configure(map, audio, "target");
+		@z.game = game;
+		z.setup(gx, gy, 0, 100000, 30);
+		game.zombies.insert_last(z);
+		player.face(a, 0, 0);
+		fh_weapon@ w = player.active_weapon;
+		w.fire_clock.force(100000);
+		w.ammo = w.max_ammo;
+		double before = z.hp;
+		game.fire(false);
+		println("  " + a + " degrees -> cell " + gx + "," + gy + ": " + (z.hp < before ? "HIT" : "miss"));
+	}
+	println("DONE");
+}

@@ -1,0 +1,260 @@
+/* Sandbox test: how fast do the zombies actually move?
+ *
+ * Loads maps/sandbox.map, which pens every zombie inside a sealed barn with the
+ * player stood well out in the open, and reports:
+ *
+ *   - how long each barricade takes to give way
+ *   - how long a zombie takes to cross open ground, in tiles per second
+ *   - how the picture changes once a barn door is opened, giving them a walking
+ *     route instead of something to break
+ *
+ * The player never fires. This measures the zombies, nothing else.
+ */
+
+#include "fh_math.nvgt"
+#include "fh_audio.nvgt"
+#include "fh_map.nvgt"
+#include "fh_map_loader.nvgt"
+#include "fh_objects.nvgt"
+#include "fh_weapons.nvgt"
+#include "fh_entity.nvgt"
+#include "fh_astar.nvgt"
+#include "fh_grenade.nvgt"
+#include "fh_zombie.nvgt"
+#include "fh_game.nvgt"
+#include "fh_camera.nvgt"
+#include "fh_buffer.nvgt"
+#include "fh_options.nvgt"
+
+sound_manager audio;
+weapon_library weapons;
+buffer_set buffers;
+
+/* Per zombie speed bookkeeping.
+ *
+ * Speed is measured between the first step and the last, not across the whole
+ * life. A zombie spends its first several seconds hammering on a barricade and,
+ * once it arrives, the rest of the match standing on the player swinging, and
+ * averaging over either of those says nothing about how fast it travels. */
+class tracked {
+	string name;
+	double last_x = 0, last_y = 0, last_z = 0;
+	double distance = 0;
+	int steps = 0;
+	uint64 first_seen = 0;
+	uint64 first_move = 0;
+	uint64 last_move = 0;
+	uint64 left_barn = 0;
+	bool outside = false;
+
+	/* Distance and time once it is out in the open, which is the figure that
+	 * matters: inside the barn it is stood still hitting a barricade, and once it
+	 * reaches the player it is stood still hitting them. */
+	double open_distance = 0;
+	int open_steps = 0;
+	uint64 open_first_move = 0;
+	uint64 open_last_move = 0;
+
+	double get_travel_seconds() const property {
+		if (first_move == 0 or last_move <= first_move) return 0;
+		return double(last_move - first_move) / 1000.0;
+	}
+
+	double get_open_seconds() const property {
+		if (open_first_move == 0 or open_last_move <= open_first_move) return 0;
+		return double(open_last_move - open_first_move) / 1000.0;
+	}
+}
+
+tracked@[] tracks;
+
+tracked@ track_for(fh_zombie@ z) {
+	for (uint i = 0; i < tracks.length(); i++) {
+		if (tracks[i].name == z.name) return tracks[i];
+	}
+	tracked t;
+	t.name = z.name;
+	t.last_x = z.x;
+	t.last_y = z.y;
+	t.last_z = z.z;
+	t.first_seen = ticks();
+	tracks.insert_last(t);
+	return t;
+}
+
+bool inside_barn(double x, double y) {
+	return x >= -10 and x <= 10 and y >= -10 and y <= 10;
+}
+
+void main() {
+	// Tests live in tests/, but the game's data, maps and weapon definitions are
+	// addressed relative to the project root, so step up if we started below it.
+	if (!directory_exists("data")) chdir("..");
+	show_window("Final Hour sandbox test");
+	audio.init(true);
+	// Quiet, so the console output is the interesting part.
+	audio.set_category_volume(CAT_MUSIC, 0);
+	audio.set_category_volume(CAT_AMBIENCE, 0);
+	weapons.load_all(audio);
+
+	map_loader loader;
+	world_map@ map = loader.load("maps/sandbox.map", audio);
+	if (@map == null) {
+		println("MAP LOAD FAILED: " + loader.error);
+		return;
+	}
+	println("map: " + map.name + " bounds " + map.bounds.to_string());
+	println("  pacing from the map: at most " + int(map.max_simultaneous_zombies) + " at once, one every " + int(map.spawn_interval) + "ms");
+	int windows = 0, doors = 0;
+	for (uint i = 0; i < map.objects.length(); i++) {
+		map_window@ w = cast<map_window>(map.objects[i]);
+		map_door@ d = cast<map_door>(map.objects[i]);
+		if (@w != null) windows++;
+		if (@d != null) doors++;
+	}
+	println("  barricades=" + windows + " doors=" + doors + " zombie spawns=" + map.zombie_spawns.length());
+	println("  barn floor (0,0,0): [" + map.get_tile_at(0, 0, 0) + "]  barn wall (-10,-5,0): [" + map.get_tile_at(-10, -5, 0) + "]");
+	println("  field (0,-30,0): [" + map.get_tile_at(0, -30, 0) + "]  track (0,-30,0) zone: [" + map.get_zone_at(0, -30, 0) + "]");
+
+	fh_player player;
+	player.configure(map, audio, "you");
+	fh_camera camera;
+	camera.configure(map, audio);
+	fh_game game;
+	game.configure(map, audio, weapons, player, buffers);
+	camera.set_focus(player);
+	game.start();
+	// The player stands still and takes no damage; we are watching, not playing.
+	player.max_hp = 1000000;
+	player.hp = 1000000;
+	double spawn_distance = get_3d_distance(player.x, player.y, player.z, 0, 0, 0);
+	println("player at " + int(player.x) + "," + int(player.y) + "," + int(player.z) + ", " + fh_number(spawn_distance, 1) + " tiles from the middle of the barn");
+
+	println("--- phase one: barn sealed, they have to break out ---");
+	run_phase(game, player, map, 60000);
+	report(game);
+
+	println("--- phase two: south door opened, they have a way to walk ---");
+	map_object@[]@ south = map.get_objects_by_class("south_door");
+	if (south.length() == 0) println("  (no door with id south_door found)");
+	else {
+		map_door@ d = cast<map_door>(south[0]);
+		if (@d != null) {
+			d.open_door();
+			println("  south door is now " + (d.open ? "open" : "shut") + "; doorway tile (0,-10,0) is now [" + map.get_tile_at(0, -10, 0) + "]");
+		}
+	}
+	// Clear the field and board the barricades back up, so the only easy way out
+	// is the door we just opened and the comparison is honest.
+	for (uint i = 0; i < game.zombies.length(); i++) game.zombies[i].removed = true;
+	game.loop();
+	for (uint i = 0; i < map.objects.length(); i++) {
+		map_window@ w = cast<map_window>(map.objects[i]);
+		if (@w != null and w.open) w.fix();
+	}
+	game.setup_round(game.round);
+	println("  field cleared, barricades repaired, " + game.zombies.length() + " zombies left alive");
+	tracks.resize(0);
+	run_phase(game, player, map, 45000);
+	report(game);
+	println("DONE");
+}
+
+void run_phase(fh_game@ game, fh_player@ player, world_map@ map, uint64 duration) {
+	uint64 started = ticks();
+	int broken_before = count_broken(map);
+	timer report_clock;
+	while (ticks() - started < duration) {
+		wait(5);
+		audio.loop();
+		player.loop();
+		game.loop();
+		// Follow every live zombie, adding up the ground it covers.
+		for (uint i = 0; i < game.zombies.length(); i++) {
+			fh_zombie@ z = game.zombies[i];
+			if (z.dead) continue;
+			tracked@ t = track_for(z);
+			double moved = get_3d_distance(t.last_x, t.last_y, t.last_z, z.x, z.y, z.z);
+			// Ignore the teleport a bored zombie makes back to a spawn.
+			if (moved > 0 and moved < 3) {
+				t.distance += moved;
+				t.steps++;
+				if (t.first_move == 0) t.first_move = ticks();
+				t.last_move = ticks();
+				if (t.outside) {
+					t.open_distance += moved;
+					t.open_steps++;
+					if (t.open_first_move == 0) t.open_first_move = ticks();
+					t.open_last_move = ticks();
+				}
+			}
+			t.last_x = z.x;
+			t.last_y = z.y;
+			t.last_z = z.z;
+			if (!t.outside and !inside_barn(z.x, z.y)) {
+				t.outside = true;
+				t.left_barn = ticks();
+				println("  [" + ((ticks() - started) / 1000) + "s] " + z.name + " is out of the barn at " + int(z.x) + "," + int(z.y) + ", " + fh_number(get_3d_distance(z.x, z.y, z.z, player.x, player.y, player.z), 1) + " tiles from the player");
+			}
+		}
+		int broken_now = count_broken(map);
+		if (broken_now != broken_before) {
+			println("  [" + ((ticks() - started) / 1000) + "s] a barricade gave way, " + broken_now + " of 12 now open");
+			broken_before = broken_now;
+		}
+		if (report_clock.elapsed >= 15000) {
+			report_clock.restart();
+			println("  [" + ((ticks() - started) / 1000) + "s] " + game.zombies.length() + " out, " + int(game.total_zombies) + " left to spawn, round " + game.round + ", " + game.describe_radar(60));
+		}
+	}
+}
+
+int count_broken(world_map@ map) {
+	int broken = 0;
+	for (uint i = 0; i < map.objects.length(); i++) {
+		map_window@ w = cast<map_window>(map.objects[i]);
+		if (@w != null and w.open) broken++;
+	}
+	return broken;
+}
+
+void report(fh_game@ game) {
+	println("  --- speeds, measured from first step to last ---");
+	double total_tiles = 0;
+	double total_seconds = 0;
+	int total_steps = 0;
+	int counted = 0;
+	double open_tiles = 0;
+	double open_seconds = 0;
+	int open_steps = 0;
+	int open_counted = 0;
+	for (uint i = 0; i < tracks.length(); i++) {
+		tracked@ t = tracks[i];
+		double seconds = t.travel_seconds;
+		if (seconds <= 1 or t.distance < 4) continue;
+		counted++;
+		total_tiles += t.distance;
+		total_seconds += seconds;
+		total_steps += t.steps;
+		string escaped = t.outside ? ", out of the barn " + fh_number(double(t.left_barn - t.first_seen) / 1000.0, 1) + "s after spawning" : ", never got out";
+		println("    " + t.name + ": " + fh_number(t.distance, 1) + " tiles over " + fh_number(seconds, 1) + "s = " + fh_number(t.distance / seconds, 2) + " tiles per second overall, " + t.steps + " steps" + escaped);
+		double open = t.open_seconds;
+		if (open > 1 and t.open_distance > 4) {
+			println("        in the open: " + fh_number(t.open_distance, 1) + " tiles over " + fh_number(open, 1) + "s = " + fh_number(t.open_distance / open, 2) + " tiles per second, " + fh_number(double(t.open_steps) / open, 2) + " steps per second");
+			open_tiles += t.open_distance;
+			open_seconds += open;
+			open_steps += t.open_steps;
+			open_counted++;
+		}
+	}
+	if (open_counted > 0) {
+		println("    crossing open ground, across " + open_counted + ": " + fh_number(open_tiles / open_seconds, 2) + " tiles per second, " + fh_number(double(open_steps) / open_seconds, 2) + " steps per second");
+	}
+	if (counted == 0) {
+		println("    nothing moved far enough to measure");
+		return;
+	}
+	println("    average across " + counted + ": " + fh_number(total_tiles / total_seconds, 2) + " tiles per second, " + fh_number(double(total_steps) / total_seconds, 2) + " steps per second");
+	println("    a zombie is meant to take one step every 260 to 360 ms, so about " + fh_number(1000.0 / 310.0, 2) + " steps per second");
+	println("    the player walks at " + fh_number(1000.0 / 270.0, 2) + " and sprints at " + fh_number(1000.0 / 184.0, 2) + " tiles per second");
+}

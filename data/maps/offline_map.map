@@ -1,0 +1,37 @@
+{
+    "minx": 0, "maxx": 100, "miny": 0, "maxy": 100, "minz": 0, "maxz": 20,
+    "elements": [
+        {
+            "type": "platform",
+            "data": {
+                "id": "floor",
+                "minx": 0, "maxx": 100,
+                "miny": 0, "maxy": 100,
+                "minz": 0, "maxz": 1,
+                "type": "grass" 
+            }
+        },
+         {
+            "type": "wall",
+            "data": {
+                "id": "border_wall_1",
+                "minx": -1, "maxx": 0,
+                "miny": 0, "maxy": 100,
+                "minz": 0, "maxz": 20,
+                "type": "wall_concrete"
+            }
+        },
+        {
+            "type": "zone",
+            "data": {
+                "id": "spawn_zone",
+                "minx": 0, "maxx": 100,
+                "miny": 0, "maxy": 100,
+                "minz": 0, "maxz": 20,
+                "name": "Spawn Area"
+            }
+        }
+    ],
+    "spawns": [{"x": 50, "y": 50, "z": 1}],
+    "zombiespawns": [{"x": 10, "y": 10, "z": 1}, {"x": 90, "y": 90, "z": 1}]
+}

@@ -1,0 +1,350 @@
+/* fh_map_loader.nvgt - builds a world_map from an XML map file.
+ *
+ * Implements the syntax documented in final-hour-docs/docs/xml_map_syntax.md and
+ * accepted by final-hour-server-public/map_schema.xsd, including the relative
+ * coordinate behaviour of nested area elements.
+ *
+ * Where the documentation and the shipped maps disagree on an attribute name the
+ * loader accepts both. main.map for instance writes decayTime and hp where the
+ * documentation says decay_time and health, and existing maps should keep
+ * loading.
+ */
+
+#include "fh_map.nvgt"
+#include "fh_objects.nvgt"
+#include "fh_xml.nvgt"
+
+/* What a map says about itself, without building it.
+ *
+ * The menu needs to know which maps a player may start a match on, and the
+ * public element in the head is exactly that flag; main.map, the original's
+ * lobby, deliberately does not have one. */
+class map_summary {
+	string path;
+	string name;
+	bool is_public = false;
+	bool has_zombie_spawns = false;
+	/* Empty for an ordinary survival map; otherwise "rescue", "lockdown" or
+	 * "research". See world_map.mission_kind in fh_map.nvgt. */
+	string mission_kind;
+}
+
+/* Reads the heads of every map in a directory. */
+map_summary@[]@ list_maps(const string&in directory) {
+	map_summary@[] result;
+	if (!directory_exists(directory)) return result;
+	string[]@ files = find_files(directory + "/*.map");
+	for (uint i = 0; i < files.length(); i++) {
+		xml_parser parser;
+		xml_node@ root = parser.parse_file(directory + "/" + files[i]);
+		if (@root == null or root.name != "map") continue;
+		map_summary s;
+		s.path = directory + "/" + files[i];
+		s.name = files[i].substr(0, files[i].length() - 4);
+		xml_node@ head = root.child("head");
+		if (@head != null and @head.child("public") != null) s.is_public = true;
+		if (@head != null) {
+			xml_node@ mission = head.child("mission");
+			if (@mission != null) s.mission_kind = mission.attr("type");
+		}
+		xml_node@ body = root.child("body");
+		if (@body != null) s.has_zombie_spawns = count_zombie_spawns(body) > 0;
+		result.insert_last(s);
+	}
+	return result;
+}
+
+/* Zombie spawns may be nested inside area elements, so this recurses. */
+uint count_zombie_spawns(xml_node@ parent) {
+	uint total = 0;
+	for (uint i = 0; i < parent.children.length(); i++) {
+		if (parent.children[i].name == "zombiespawn") total++;
+		else if (parent.children[i].name == "area") total += count_zombie_spawns(parent.children[i]);
+	}
+	return total;
+}
+
+class map_loader {
+	string error;
+	private int next_id = 0;
+
+	world_map@ load(const string&in path, sound_manager@ audio) {
+		xml_parser parser;
+		xml_node@ root = parser.parse_file(path);
+		if (@root == null) {
+			error = "could not read " + path + ": " + parser.error;
+			return null;
+		}
+		if (root.name != "map") {
+			error = path + " has <" + root.name + "> as its root element, expected <map>";
+			return null;
+		}
+		double[]@ b = root.attr_numbers("bounds");
+		if (b.length() < 6) {
+			error = path + " has no usable bounds attribute on its map element";
+			return null;
+		}
+		world_map m;
+		m.name = map_name_from_path(path);
+		m.bounds = fh_bounds(b[0], b[1], b[2], b[3], b[4], b[5]);
+
+		xml_node@ head = root.child("head");
+		if (@head != null) {
+			if (@head.child("public") != null) m.is_public = true;
+			xml_node@ rounds = head.child("rounds");
+			if (@rounds != null and rounds.has("sounds")) m.round_sounds = rounds.attr("sounds");
+			xml_node@ spawning = head.child("spawning");
+			if (@spawning != null) {
+				if (spawning.has("max")) m.max_simultaneous_zombies = spawning.attr_number("max", -1);
+				if (spawning.has("interval")) m.spawn_interval = spawning.attr_number("interval", -1);
+			}
+			xml_node@ mission = head.child("mission");
+			if (@mission != null) m.mission_kind = mission.attr("type");
+		}
+
+		xml_node@ body = root.child("body");
+		if (@body == null) {
+			error = path + " has no body element";
+			return null;
+		}
+		// The map element's own bounds are the outermost frame of reference, so
+		// top level children are already absolute; only nested areas shift.
+		read_children(m, body, 0, 0, 0, audio);
+		m.finalise();
+		// Doors paint themselves over the platforms beneath them, so they have to
+		// be applied after the grid exists.
+		for (uint i = 0; i < m.objects.length(); i++) {
+			map_door@ d = cast<map_door>(m.objects[i]);
+			if (@d != null) d.apply_state();
+		}
+		// Windows read the tile they sit in, which means they have to come after
+		// the doors have had their say.
+		for (uint i = 0; i < m.objects.length(); i++) {
+			map_window@ w = cast<map_window>(m.objects[i]);
+			if (@w != null and w.underlying_tile == "wall") w.underlying_tile = m.get_tile_at(w.area.minx, w.area.miny, w.area.minz);
+		}
+		return m;
+	}
+
+	private string map_name_from_path(const string&in path) {
+		string p = path.replace("\\", "/");
+		int slash = p.rfind("/");
+		if (slash >= 0) p = p.substr(uint(slash + 1));
+		int dot = p.rfind(".");
+		if (dot > 0) p = p.substr(0, uint(dot));
+		return p;
+	}
+
+	private string make_id(const string&in kind) {
+		next_id++;
+		return kind + next_id;
+	}
+
+	/* Reads one level of map semantics. ox/oy/oz carry the accumulated offset
+	 * introduced by enclosing area elements. */
+	private void read_children(world_map@ m, xml_node@ parent, double ox, double oy, double oz, sound_manager@ audio) {
+		for (uint i = 0; i < parent.children.length(); i++) {
+			xml_node@ node = parent.children[i];
+			string tag = node.name;
+			if (tag == "area") {
+				double[]@ ab = node.attr_numbers("bounds");
+				if (ab.length() >= 6) read_children(m, node, ox + ab[0], oy + ab[2], oz + ab[4], audio);
+				else read_children(m, node, ox, oy, oz, audio);
+				continue;
+			}
+			read_element(m, node, tag, ox, oy, oz, audio);
+		}
+	}
+
+	private fh_bounds element_bounds(xml_node@ node, double ox, double oy, double oz, bool&out ok) {
+		ok = false;
+		fh_bounds result;
+		double[]@ b = node.attr_numbers("bounds");
+		if (b.length() >= 6) {
+			result = fh_bounds(b[0] + ox, b[1] + ox, b[2] + oy, b[3] + oy, b[4] + oz, b[5] + oz);
+			ok = true;
+			return result;
+		}
+		double[]@ p = node.attr_numbers("position");
+		if (p.length() >= 3) {
+			result = fh_bounds(p[0] + ox, p[0] + ox, p[1] + oy, p[1] + oy, p[2] + oz, p[2] + oz);
+			ok = true;
+		}
+		return result;
+	}
+
+	private void read_element(world_map@ m, xml_node@ node, const string&in tag, double ox, double oy, double oz, sound_manager@ audio) {
+		bool ok = false;
+		fh_bounds area = element_bounds(node, ox, oy, oz, ok);
+		if (!ok) return;
+		string id = node.attr("id");
+		string cls = node.attr("class");
+
+		if (tag == "platform") {
+			map_platform p;
+			p.area = area;
+			p.tiletype = node.attr("type", "air");
+			m.platforms.insert_last(p);
+			return;
+		}
+		if (tag == "zone") {
+			map_zone z;
+			z.area = area;
+			z.text = node.text;
+			m.zones.insert_last(z);
+			return;
+		}
+		if (tag == "reverb") {
+			map_reverb r;
+			r.area = area;
+			r.decay_time = first_number(node, "decay_time", "decaytime", 1.49);
+			r.density = first_number(node, "density", "density", 1.0);
+			r.diffusion = first_number(node, "diffusion", "diffusion", 1.0);
+			r.gain = first_number(node, "gain", "gain", 0.32);
+			m.reverbs.insert_last(r);
+			return;
+		}
+		if (tag == "ambience" or tag == "music" or tag == "soundsource") {
+			map_soundzone s;
+			s.area = area;
+			s.sound = node.attr("sound");
+			s.volume = node.attr_number("volume", 100);
+			if (tag == "music") {
+				// Music sounds live in data/music and are heard flat, not from a
+				// point in the world.
+				s.positional = false;
+				s.category = CAT_MUSIC;
+				if (!s.sound.starts_with("music/")) s.sound = "music/" + s.sound;
+				m.musics.insert_last(s);
+			} else if (tag == "ambience") {
+				s.positional = false;
+				s.category = CAT_AMBIENCE;
+				m.ambiences.insert_last(s);
+			} else {
+				s.positional = true;
+				s.category = CAT_AMBIENCE;
+				m.sources.insert_last(s);
+			}
+			return;
+		}
+		if (tag == "pannable") {
+			map_pannable p;
+			p.position = area.centre;
+			p.sound = node.attr("sound");
+			p.volume = node.attr_number("volume", 100);
+			m.pannables.insert_last(p);
+			return;
+		}
+		if (tag == "playerspawn") {
+			map_spawn s;
+			s.area = area;
+			s.name = id.is_empty() ? cls : id;
+			m.player_spawns.insert_last(s);
+			return;
+		}
+		if (tag == "zombiespawn") {
+			map_spawn s;
+			s.area = area;
+			s.name = node.attr("name", id.is_empty() ? cls : id);
+			s.z_bound = node.attr_bool("z_bound", false);
+			// Spawns can start switched off, waiting for a door to activate them.
+			s.active = node.attr_bool("active", true);
+			m.zombie_spawns.insert_last(s);
+			return;
+		}
+		if (tag == "door") {
+			map_door d;
+			d.configure(m, audio);
+			d.area = area;
+			d.id = id.is_empty() ? make_id("door") : id;
+			d.class_name = cls;
+			d.walltype = node.attr("walltype", "wall");
+			d.tiletype = node.attr("tiletype", "concrete");
+			d.minpoints = node.attr_number("minpoints", 0);
+			d.activates = node.attr("activates");
+			d.open = node.attr_bool("open", false);
+			m.objects.insert_last(d);
+			return;
+		}
+		if (tag == "wallbuy") {
+			map_wallbuy w;
+			w.configure(m, audio);
+			w.area = area;
+			w.id = id.is_empty() ? make_id("wallbuy") : id;
+			w.class_name = cls;
+			w.weapon_name = node.attr("weapon_name");
+			w.weapon_cost = node.attr_number("weapon_cost", 0);
+			w.ammo_cost = node.attr_number("ammo_cost", 0);
+			m.objects.insert_last(w);
+			return;
+		}
+		if (tag == "window") {
+			map_window w;
+			w.configure(m, audio);
+			w.id = id.is_empty() ? make_id("window") : id;
+			w.class_name = cls;
+			w.setup(area.minx, area.miny, area.minz, first_number(node, "health", "hp", 500));
+			m.objects.insert_last(w);
+			return;
+		}
+		if (tag == "perkmachine") {
+			map_perk_machine p;
+			p.configure(m, audio);
+			p.area = area;
+			p.id = id.is_empty() ? make_id("perk") : id;
+			p.class_name = cls;
+			p.perk = node.attr("perk").lower();
+			p.price = node.attr_number("price", 0);
+			p.quantity = node.has("quantity") ? node.attr_number("quantity", -1) : -1;
+			p.allow_duplicate = node.attr_bool("allowduplicate", false);
+			p.ambient_sound = node.attr("sound");
+			// A machine with a name waits for the door that activates it.
+			if (node.has("name")) p.class_name = node.attr("name");
+			if (!node.has("name")) p.activate();
+			m.objects.insert_last(p);
+			return;
+		}
+		if (tag == "powerswitch") {
+			map_power_switch s;
+			s.configure(m, audio);
+			s.area = area;
+			s.id = id.is_empty() ? make_id("power") : id;
+			s.class_name = cls;
+			s.cost = node.attr_number("cost", 0);
+			m.objects.insert_last(s);
+			return;
+		}
+		if (tag == "survivor") {
+			map_spawn s;
+			s.area = area;
+			s.name = node.attr("name", "Survivor");
+			m.survivor_spawns.insert_last(s);
+			return;
+		}
+		if (tag == "missionzone") {
+			map_spawn s;
+			s.area = area;
+			s.name = node.attr("name");
+			m.mission_zones.insert_last(s);
+			return;
+		}
+		if (tag == "interactable") {
+			map_interactable it;
+			it.configure(m, audio);
+			it.area = area;
+			it.id = id.is_empty() ? make_id("interactable") : id;
+			it.class_name = cls;
+			it.message = node.text;
+			m.objects.insert_last(it);
+			return;
+		}
+		// Unknown elements are ignored rather than fatal, so that maps written
+		// for a newer server still load what we do understand.
+	}
+
+	private double first_number(xml_node@ node, const string&in preferred, const string&in alternate, double fallback) {
+		if (node.has(preferred)) return node.attr_number(preferred, fallback);
+		if (node.has(alternate)) return node.attr_number(alternate, fallback);
+		return fallback;
+	}
+}

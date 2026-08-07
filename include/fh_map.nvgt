@@ -1,0 +1,480 @@
+/* fh_map.nvgt - the game world.
+ *
+ * Ported from libs/world_map.py in the python client and libs/world_map/ in the
+ * typescript server, which between them define what a Final Hour map is: a
+ * bounding box filled with overlapping boxes of tile types, plus zones,
+ * ambience, music, reverb, spawn points and interactable objects.
+ *
+ * The original looked a tile up by walking its whole platform list and taking
+ * the last box that matched, so later platforms paint over earlier ones. That is
+ * cheap enough when the player takes a step, but tile lookups also drive
+ * pathfinding and bullet travel, where they happen thousands of times a second.
+ * So platforms are rasterised into a flat grid at load time, which keeps the
+ * same last-one-wins semantics while making lookups constant time. Very large
+ * maps fall back to the original scan rather than allocating an enormous grid.
+ */
+
+#include "fh_math.nvgt"
+#include "fh_xml.nvgt"
+#include "fh_audio.nvgt"
+
+/* Above this many cells we keep the platform list instead of rasterising.
+ * 12 million cells is roughly 24 MB, which comfortably covers any hand built
+ * map while refusing to allocate gigabytes for a pathological one. */
+const uint64 MAX_RASTER_CELLS = 12000000;
+
+const string TILE_AIR = "air";
+
+class fh_bounds {
+	double minx = 0, maxx = 0, miny = 0, maxy = 0, minz = 0, maxz = 0;
+
+	fh_bounds() {}
+
+	fh_bounds(double minx, double maxx, double miny, double maxy, double minz, double maxz) {
+		this.minx = minx;
+		this.maxx = maxx;
+		this.miny = miny;
+		this.maxy = maxy;
+		this.minz = minz;
+		this.maxz = maxz;
+	}
+
+	/* Bounds are inclusive at both ends, matching Map.in_bound in the python
+	 * client; map geometry depends on it. */
+	bool contains(double x, double y, double z) const {
+		return x >= minx and x <= maxx and y >= miny and y <= maxy and z >= minz and z <= maxz;
+	}
+
+	bool intersects(const fh_bounds&in other) const {
+		return minx <= other.maxx and maxx >= other.minx
+			and miny <= other.maxy and maxy >= other.miny
+			and minz <= other.maxz and maxz >= other.minz;
+	}
+
+	vector get_centre() const property {
+		return vector(float((minx + maxx) / 2), float((miny + maxy) / 2), float((minz + maxz) / 2));
+	}
+
+	/* A random point inside, used for spawn points. */
+	vector random_point() const {
+		return vector(
+			float(minx + (maxx - minx) * random_float()),
+			float(miny + (maxy - miny) * random_float()),
+			float(minz + (maxz - minz) * random_float())
+		);
+	}
+
+	string to_string() const {
+		return "" + minx + " " + maxx + " " + miny + " " + maxy + " " + minz + " " + maxz;
+	}
+}
+
+class map_platform {
+	fh_bounds area;
+	string tiletype;
+}
+
+class map_zone {
+	fh_bounds area;
+	string text;
+}
+
+class map_reverb {
+	fh_bounds area;
+	double decay_time = 1.49;
+	double density = 1.0;
+	double diffusion = 1.0;
+	double gain = 0.32;
+}
+
+/* A looping sound tied to a region. Ambience and music both work this way: they
+ * start when the player enters the region and stop when they leave. Ambience is
+ * heard positionally through the region's box, music is not. */
+class map_soundzone {
+	fh_bounds area;
+	string sound;
+	double volume = 100;
+	bool positional = true;
+	string category = CAT_AMBIENCE;
+	fh_sound@ handle;
+	bool active = false;
+}
+
+/* A point source that is always audible from wherever it can be heard. */
+class map_pannable {
+	vector position;
+	string sound;
+	double volume = 100;
+	fh_sound@ handle;
+}
+
+class map_spawn {
+	fh_bounds area;
+	string name;
+	bool z_bound = false;
+	bool active = true;
+}
+
+/* Base class for anything sitting in a map that the player can use: doors,
+ * wallbuys, windows, perk machines, the power switch. The concrete kinds live in
+ * fh_objects.nvgt; the base is here so that world_map can hold a list of them.
+ */
+class map_object {
+	world_map@ map;
+	sound_manager@ audio;
+	string id;
+	string class_name;
+	fh_bounds area;
+	/* A looping sound the object makes while it is working, for example a perk
+	 * machine's jingle. */
+	string ambient_sound;
+	fh_sound@ ambient_handle;
+	bool active = true;
+
+	void configure(world_map@ map, sound_manager@ audio) {
+		@this.map = map;
+		@this.audio = audio;
+	}
+
+	/* Interaction range. The originals each pad their bounds slightly so that
+	 * you can use something from the tile in front of it. */
+	double get_reach() const property {
+		return 1.0;
+	}
+
+	bool in_reach(double x, double y, double z) const {
+		double r = reach;
+		return x >= area.minx - r and x <= area.maxx + r
+			and y >= area.miny - r and y <= area.maxy + r
+			and z >= area.minz - r and z <= area.maxz + r;
+	}
+
+	/* Returns true if the interaction did something, so that the gameplay loop
+	 * knows not to try the next object along. */
+	bool on_interact(fh_player@ user, double angle, double pitch) {
+		return false;
+	}
+
+	void loop() {}
+
+	void start_ambient(double volume = 30) {
+		if (ambient_sound.is_empty() or @audio == null or @ambient_handle != null) return;
+		vector c = area.centre;
+		@ambient_handle = audio.play_3d(ambient_sound, c.x, c.y, c.z, true, volume, CAT_WORLD);
+	}
+
+	void stop_ambient() {
+		if (@ambient_handle == null) return;
+		ambient_handle.destroy();
+		@ambient_handle = null;
+	}
+
+	void destroy() {
+		stop_ambient();
+	}
+
+	void play_here(const string&in path, double volume = 100) {
+		if (@audio == null) return;
+		vector c = area.centre;
+		audio.play_unbound(path, c.x, c.y, c.z, volume, CAT_WORLD);
+	}
+}
+
+class world_map {
+	fh_bounds bounds;
+	string name;
+	bool is_public = false;
+	/* Which set of round announcement sounds this map uses (data/rounds/N). */
+	string round_sounds = "1";
+	/* Optional pacing overrides from the map's head element. Negative means use
+	 * the game's own values. A quiet map can ask for fewer zombies at once and a
+	 * longer gap between them. */
+	double max_simultaneous_zombies = -1;
+	double spawn_interval = -1;
+	/* Empty for an ordinary survival map. Set from <head><mission type=".."/></head>
+	 * to "rescue", "lockdown" or "research", which is both what marks a map as
+	 * mission-only (so it is hidden from the ordinary map list) and which kind of
+	 * fh_mission to build for it; see make_mission in fh_missions.nvgt. */
+	string mission_kind;
+
+	map_platform@[] platforms;
+	map_zone@[] zones;
+	map_reverb@[] reverbs;
+	map_soundzone@[] ambiences;
+	map_soundzone@[] musics;
+	map_soundzone@[] sources;
+	map_pannable@[] pannables;
+	map_spawn@[] player_spawns;
+	map_spawn@[] zombie_spawns;
+	map_object@[] objects;
+	/* Where a rescue mission's survivors start out, caged. */
+	map_spawn@[] survivor_spawns;
+	/* Named points and areas a mission reads by name: an extraction zone, a
+	 * lockdown zone and its console, a specimen's pen, a containment point.
+	 * One generic list rather than a new class per mission, the same way
+	 * player_spawns/zombie_spawns are just named map_spawns. */
+	map_spawn@[] mission_zones;
+
+	/* Whether the map's power switch has been thrown. Perk machines and some
+	 * doors wait on this. */
+	bool power_on = false;
+
+	private string[] tile_names;
+	private dictionary tile_ids;
+	/* Properties of each tile type, worked out once when the type is first seen.
+	 * Pathfinding asks whether a cell is walkable tens of thousands of times per
+	 * search, and doing that by copying the type name out of the grid and calling
+	 * starts_with on it is about fifty times slower than reading a flag. */
+	private bool[] tile_blocks;
+	private bool[] tile_walls;
+	private bool[] tile_airs;
+	private uint16[] grid;
+	private bool grid_ready = false;
+	private int gw = 0, gh = 0, gd = 0;
+	private int ox = 0, oy = 0, oz = 0;
+
+	world_map() {
+		// Index 0 is always the empty tile, which the original represents as "".
+		tile_names.insert_last("");
+		tile_ids.set("", int(0));
+		tile_blocks.insert_last(true);
+		tile_walls.insert_last(false);
+		tile_airs.insert_last(false);
+	}
+
+	bool in_bounds(double x, double y, double z) const {
+		return bounds.contains(x, y, z);
+	}
+
+	private int tile_id(const string&in tiletype) {
+		int id = 0;
+		if (tile_ids.get(tiletype, id)) return id;
+		id = int(tile_names.length());
+		tile_names.insert_last(tiletype);
+		tile_ids.set(tiletype, id);
+		bool wall = tiletype.starts_with("wall");
+		tile_walls.insert_last(wall);
+		tile_airs.insert_last(tiletype == TILE_AIR);
+		// Walls block movement, and so does the void: you cannot walk where the
+		// map defines nothing.
+		tile_blocks.insert_last(wall or tiletype.is_empty());
+		return id;
+	}
+
+	/* The tile type's index at a point, or zero where the map has nothing. Cheap
+	 * enough to call from a pathfinder inner loop. */
+	int get_tile_index_at(int x, int y, int z) const {
+		if (grid_ready) {
+			if (!cell_in_grid(x, y, z)) return 0;
+			return int(grid[uint(cell_index(x, y, z))]);
+		}
+		int found = 0;
+		for (uint i = 0; i < platforms.length(); i++) {
+			if (!platforms[i].area.contains(x, y, z)) continue;
+			int id = 0;
+			tile_ids.get(platforms[i].tiletype, id);
+			found = id;
+		}
+		return found;
+	}
+
+	/* Builds the tile grid. Called once the map's platforms are all loaded. */
+	void finalise() {
+		ox = int(floor(bounds.minx));
+		oy = int(floor(bounds.miny));
+		oz = int(floor(bounds.minz));
+		gw = int(ceil(bounds.maxx)) - ox + 1;
+		gh = int(ceil(bounds.maxy)) - oy + 1;
+		gd = int(ceil(bounds.maxz)) - oz + 1;
+		if (gw <= 0 or gh <= 0 or gd <= 0) {
+			grid_ready = false;
+			return;
+		}
+		uint64 cells = uint64(gw) * uint64(gh) * uint64(gd);
+		if (cells > MAX_RASTER_CELLS) {
+			grid_ready = false;
+			return;
+		}
+		grid.resize(uint(cells));
+		for (uint i = 0; i < grid.length(); i++) grid[i] = 0;
+		for (uint i = 0; i < platforms.length(); i++) paint(platforms[i].area, platforms[i].tiletype);
+		grid_ready = true;
+	}
+
+	private int cell_index(int x, int y, int z) const {
+		return ((z - oz) * gh + (y - oy)) * gw + (x - ox);
+	}
+
+	private bool cell_in_grid(int x, int y, int z) const {
+		return x >= ox and x < ox + gw and y >= oy and y < oy + gh and z >= oz and z < oz + gd;
+	}
+
+	/* Writes a tile type over a region of the grid, later paint winning over
+	 * earlier. Doors use this when they open. */
+	void paint(const fh_bounds&in area, const string&in tiletype) {
+		if (!grid_ready and grid.length() == 0) return;
+		uint16 id = uint16(tile_id(tiletype));
+		int x0 = int(floor(area.minx)), x1 = int(floor(area.maxx));
+		int y0 = int(floor(area.miny)), y1 = int(floor(area.maxy));
+		int z0 = int(floor(area.minz)), z1 = int(floor(area.maxz));
+		for (int z = z0; z <= z1; z++) {
+			if (z < oz or z >= oz + gd) continue;
+			for (int y = y0; y <= y1; y++) {
+				if (y < oy or y >= oy + gh) continue;
+				for (int x = x0; x <= x1; x++) {
+					if (x < ox or x >= ox + gw) continue;
+					grid[uint(cell_index(x, y, z))] = id;
+				}
+			}
+		}
+	}
+
+	/* Adds a platform after the map is loaded, keeping the grid in step. */
+	void add_platform(const fh_bounds&in area, const string&in tiletype) {
+		map_platform p;
+		p.area = area;
+		p.tiletype = tiletype;
+		platforms.insert_last(p);
+		if (grid_ready) paint(area, tiletype);
+	}
+
+	/* The tile the given point stands on, or "" where the map has nothing. */
+	string get_tile_at(double x, double y, double z) const {
+		int ix = fh_trunc(x), iy = fh_trunc(y), iz = fh_trunc(z);
+		if (grid_ready) {
+			if (!cell_in_grid(ix, iy, iz)) return "";
+			return tile_names[grid[uint(cell_index(ix, iy, iz))]];
+		}
+		string found = "";
+		for (uint i = 0; i < platforms.length(); i++) {
+			if (platforms[i].area.contains(ix, iy, iz)) found = platforms[i].tiletype;
+		}
+		return found;
+	}
+
+	/* Walls block movement, and so does the void: you cannot walk where the map
+	 * defines nothing. Matches ServerMap.is_unwalkable in offline_server.py and
+	 * is_unwalkable in the typescript server. */
+	bool is_unwalkable(double x, double y, double z) const {
+		return tile_blocks[uint(get_tile_index_at(fh_trunc(x), fh_trunc(y), fh_trunc(z)))];
+	}
+
+	bool is_unwalkable_cell(int x, int y, int z) const {
+		return tile_blocks[uint(get_tile_index_at(x, y, z))];
+	}
+
+	bool is_wall(double x, double y, double z) const {
+		return tile_walls[uint(get_tile_index_at(fh_trunc(x), fh_trunc(y), fh_trunc(z)))];
+	}
+
+	bool is_air(double x, double y, double z) const {
+		return tile_airs[uint(get_tile_index_at(fh_trunc(x), fh_trunc(y), fh_trunc(z)))];
+	}
+
+	string get_zone_at(double x, double y, double z) const {
+		string found = "";
+		for (uint i = 0; i < zones.length(); i++) {
+			if (zones[i].area.contains(x, y, z)) found = zones[i].text;
+		}
+		return found;
+	}
+
+	map_reverb@ get_reverb_at(double x, double y, double z) {
+		map_reverb@ found = null;
+		for (uint i = 0; i < reverbs.length(); i++) {
+			if (reverbs[i].area.contains(x, y, z)) @found = reverbs[i];
+		}
+		return found;
+	}
+
+	/* True if nothing solid stands between two points. Used for zombie sight
+	 * lines and for muffling sounds heard through walls. */
+	bool clear_line(double x1, double y1, double z1, double x2, double y2, double z2) const {
+		double dist = get_3d_distance(x1, y1, z1, x2, y2, z2);
+		if (dist < 1) return true;
+		int steps = int(dist * 2);
+		double dx = (x2 - x1) / steps, dy = (y2 - y1) / steps, dz = (z2 - z1) / steps;
+		double cx = x1, cy = y1, cz = z1;
+		for (int i = 0; i < steps; i++) {
+			cx += dx;
+			cy += dy;
+			cz += dz;
+			if (is_wall(cx, cy, cz)) return false;
+		}
+		return true;
+	}
+
+	vector get_player_spawn() {
+		if (player_spawns.length() == 0) return bounds.centre;
+		return player_spawns[random(0, int(player_spawns.length()) - 1)].area.random_point();
+	}
+
+	/* Picks a zombie spawn. Spawns marked z_bound are skipped unless a player
+	 * shares their z range, which stops zombies pouring out of a basement while
+	 * everyone is on the roof. */
+	map_spawn@ get_zombie_spawn(double player_z, bool have_player = true) {
+		map_spawn@[] usable;
+		for (uint i = 0; i < zombie_spawns.length(); i++) {
+			map_spawn@ s = zombie_spawns[i];
+			if (!s.active) continue;
+			if (s.z_bound and have_player and (player_z < s.area.minz or player_z > s.area.maxz)) continue;
+			usable.insert_last(s);
+		}
+		if (usable.length() == 0) {
+			// Fall back to any active spawn rather than stalling the round.
+			for (uint i = 0; i < zombie_spawns.length(); i++) {
+				if (zombie_spawns[i].active) usable.insert_last(zombie_spawns[i]);
+			}
+			if (usable.length() == 0) return null;
+		}
+		return usable[random(0, int(usable.length()) - 1)];
+	}
+
+	/* The interactable object nearest to a point that is also within its own
+	 * reach. Drives the interact key. */
+	map_object@ get_object_in_reach(double x, double y, double z) {
+		map_object@ best = null;
+		double best_distance = 0;
+		for (uint i = 0; i < objects.length(); i++) {
+			map_object@ o = objects[i];
+			if (!o.in_reach(x, y, z)) continue;
+			vector c = o.area.centre;
+			double d = get_3d_distance(x, y, z, c.x, c.y, c.z);
+			if (@best == null or d < best_distance) {
+				@best = o;
+				best_distance = d;
+			}
+		}
+		return best;
+	}
+
+	map_object@[]@ get_objects_by_class(const string&in name) {
+		map_object@[] result;
+		for (uint i = 0; i < objects.length(); i++) {
+			if (objects[i].class_name == name or objects[i].id == name) result.insert_last(objects[i]);
+		}
+		return result;
+	}
+
+	/* A named mission zone/point, or null if this map defines none by that
+	 * name. Missions look up their extraction zone, lockdown console and so on
+	 * this way rather than hardcoding an index. */
+	map_spawn@ get_mission_zone(const string&in name) {
+		for (uint i = 0; i < mission_zones.length(); i++) {
+			if (mission_zones[i].name == name) return mission_zones[i];
+		}
+		return null;
+	}
+
+	void destroy_objects() {
+		for (uint i = 0; i < objects.length(); i++) objects[i].destroy();
+	}
+
+	bool get_rasterised() const property {
+		return grid_ready;
+	}
+
+	uint get_tile_type_count() const property {
+		return tile_names.length();
+	}
+}

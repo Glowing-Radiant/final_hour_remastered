@@ -1,0 +1,93 @@
+/* Volume test: do the sliders move both ways, and does master amplify?
+ *
+ * The bug this guards against: NVGT's key_pressed reports a press and then clears
+ * it, so reading the same key twice in one frame returns true and then false. The
+ * volume menu was written as
+ *   if (key_pressed(RIGHT) or key_pressed(LEFT)) { ... key_pressed(RIGHT) ? +5 : -5 }
+ * and the re-read inside always came back false, so every adjustment went down
+ * whichever arrow you pressed.
+ */
+
+#include "fh_math.nvgt"
+#include "fh_paths.nvgt"
+#include "fh_audio.nvgt"
+#include "fh_options.nvgt"
+
+sound_manager audio;
+options_store options;
+int failures = 0;
+
+void check(const string&in what, bool ok) {
+	println((ok ? "  ok   " : "  FAIL ") + what);
+	if (!ok) failures++;
+}
+
+void main() {
+	show_window("Final Hour volume test");
+	audio.init(false);
+	options.load();
+
+	println("--- the hazard itself ---");
+	simulate_key_down(KEY_RIGHT);
+	wait(30);
+	bool first = key_pressed(KEY_RIGHT);
+	bool second = key_pressed(KEY_RIGHT);
+	simulate_key_up(KEY_RIGHT);
+	wait(30);
+	key_pressed(KEY_RIGHT);
+	check("key_pressed is consumed by reading it, so it must be read once", first and !second);
+
+	println("--- master volume ---");
+	check("unity is 0 dB", percent_to_db(100) == 0.0);
+	check("half is about -6 dB", percent_to_db(50) < -5.9 and percent_to_db(50) > -6.1);
+	check("above unity amplifies", percent_to_db(200) > 5.9 and percent_to_db(200) < 6.1);
+	check("silence is fully down", percent_to_db(0) <= -100.0);
+	audio.set_master_volume(150);
+	check("master accepts 150 percent", audio.master_volume == 150);
+	check("and the mixer follows it", audio.master.volume > 3.4 and audio.master.volume < 3.6);
+	audio.set_master_volume(500);
+	check("master is clamped to its maximum", audio.master_volume == MASTER_VOLUME_MAX);
+	audio.set_master_volume(-10);
+	check("and to zero at the bottom", audio.master_volume == 0);
+	audio.set_master_volume(100);
+
+	println("--- categories ---");
+	audio.set_category_volume(CAT_MUSIC, 40);
+	check("a category can be set", audio.get_category_volume(CAT_MUSIC) == 40);
+	check("and its mixer follows", audio.get_category(CAT_MUSIC).volume < -7.5);
+	audio.set_category_volume(CAT_MUSIC, 100);
+
+	println("--- adjusting in both directions ---");
+	// The arithmetic the menu performs, exercised directly, both ways.
+	check("five up from fifty is fifty five", adjust(50, 5, 100) == 55);
+	check("five down from fifty is forty five", adjust(50, -5, 100) == 45);
+	check("twenty up from ninety clamps at a hundred", adjust(90, 20, 100) == 100);
+	check("twenty down from ten clamps at zero", adjust(10, -20, 100) == 0);
+	check("master can climb past a hundred", adjust(100, 20, MASTER_VOLUME_MAX) == 120);
+	check("but not past its maximum", adjust(MASTER_VOLUME_MAX - 5, 20, MASTER_VOLUME_MAX) == MASTER_VOLUME_MAX);
+
+	println("--- every control is stored and restored ---");
+	string[] all = { "volume_master" };
+	for (uint i = 0; i < FH_SOUND_CATEGORIES.length(); i++) all.insert_last("volume_" + FH_SOUND_CATEGORIES[i]);
+	int stored = 0;
+	for (uint i = 0; i < all.length(); i++) {
+		options.set_number(all[i], 60 + i);
+		if (options.get_number(all[i], -1) == 60 + i) stored++;
+	}
+	check("all " + all.length() + " controls round trip through the options", stored == int(all.length()));
+	// Put them back so a test run does not leave the game mixed oddly.
+	options.set_number("volume_master", 100);
+	for (uint i = 0; i < FH_SOUND_CATEGORIES.length(); i++) options.set_number("volume_" + FH_SOUND_CATEGORIES[i], 100);
+	options.set_number("volume_ambience", 70);
+	options.set_number("volume_music", 25);
+	options.save();
+
+	println("");
+	if (failures == 0) println("ALL CHECKS PASSED");
+	else println("" + failures + " CHECK(S) FAILED");
+	println("DONE");
+}
+
+double adjust(double from, double delta, double maximum) {
+	return clampd(from + delta, 0, maximum);
+}

@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+	outpost.map - a two storey lookout tower.
+
+	A single square tower stands alone in open ground. Its ground floor takes
+	barricaded windows on three sides and a free door on the fourth; a ladder
+	in the middle climbs through a hole in its ceiling to a lookout deck on the
+	roof, open on every side, where the tower's own walls no longer stand
+	between you and whatever is crossing the ground to reach you. Step off the
+	edge on purpose or by accident and you fall, same as anywhere else.
+
+	Platforms paint over each other in document order, and the ladder column
+	is painted last on purpose so that it punches straight through both the
+	ceiling and the deck floor at the one column it occupies.
+-->
+<map bounds="-32 32 -32 32 -2 16">
+	<head>
+		<public/>
+		<rounds sounds="1"/>
+	</head>
+	<body>
+		<!-- The ground, and the sky above it. -->
+		<platform bounds="-32 32 -32 32 0 0" type="grass"/>
+		<platform bounds="-32 32 -32 32 1 15" type="air"/>
+		<platform bounds="-32 -32 -32 32 0 14" type="wallbrick"/>
+		<platform bounds="32 32 -32 32 0 14" type="wallbrick"/>
+		<platform bounds="-32 32 -32 -32 0 14" type="wallbrick"/>
+		<platform bounds="-32 32 32 32 0 14" type="wallbrick"/>
+
+		<!-- The tower's ground floor. -->
+		<platform bounds="-10 10 -10 10 0 0" type="concrete"/>
+		<platform bounds="-9 9 -9 9 1 5" type="air"/>
+		<platform bounds="-10 -10 -10 10 0 5" type="wallwood"/>
+		<platform bounds="10 10 -10 10 0 5" type="wallwood"/>
+		<platform bounds="-10 10 -10 -10 0 5" type="wallwood"/>
+		<platform bounds="-10 10 10 10 0 5" type="wallwood"/>
+		<door bounds="-2 2 -10 -10 0 4" walltype="wallwood" tiletype="concrete" minpoints="0" id="tower_door"/>
+
+		<!-- The ceiling, and the deck on top of it. -->
+		<platform bounds="-10 10 -10 10 6 6" type="wallwood"/>
+		<platform bounds="-10 10 -10 10 7 7" type="wood"/>
+
+		<!-- The ladder, painted last so it wins over the ceiling and the deck
+			at this one column and leaves a climbable hole through both. -->
+		<platform bounds="0 0 0 0 1 7" type="metal"/>
+
+		<!-- Barricades on three sides; the fourth has the door. -->
+		<window position="-10 -4 0" health="500"/>
+		<window position="-10 4 0" health="500"/>
+		<window position="10 -4 0" health="500"/>
+		<window position="4 10 0" health="500"/>
+
+		<!-- The power switch and the perk it feeds. -->
+		<powerSwitch position="-6 6 0" cost="1000"/>
+		<perkMachine position="6 6 0" perk="juggernog" price="2500" sound="perks/music/whos_who.ogg"/>
+
+		<!-- Where the zombies come from: the open ground, not the tower. -->
+		<zombieSpawn bounds="-24 -16 -6 6 0 0"/>
+		<zombieSpawn bounds="16 24 -6 6 0 0"/>
+		<zombieSpawn bounds="-6 6 16 24 0 0"/>
+
+		<playerSpawn bounds="-3 3 -20 -16 0 0"/>
+
+		<!-- Wall buys, one on the ground floor for each side of the door, and
+			a sniper rifle up on the deck for the lookout it is built for. -->
+		<wallbuy bounds="-9 -9 -6 -4 0 1" weapon_name="m1911" weapon_cost="500" ammo_cost="250"/>
+		<wallbuy bounds="9 9 -6 -4 0 1" weapon_name="mp7" weapon_cost="1000" ammo_cost="500"/>
+		<wallbuy bounds="2 4 2 4 7 8" weapon_name="dragunov_sniper" weapon_cost="2000" ammo_cost="900"/>
+
+		<!-- Names for the places you can stand. -->
+		<zone bounds="-32 32 -32 32 -2 16">open ground around the outpost</zone>
+		<zone bounds="-10 10 -10 10 0 5">the tower's ground floor</zone>
+		<zone bounds="0 0 0 0 1 6">the ladder</zone>
+		<zone bounds="-10 10 -10 10 7 8">the lookout deck</zone>
+
+		<!-- Atmosphere. -->
+		<soundSource bounds="-32 32 -32 32 0 15" sound="ambience/wind1.ogg" volume="20"/>
+		<soundSource bounds="-10 10 -10 10 0 5" sound="ambience/room1.ogg" volume="10"/>
+		<soundSource bounds="-10 10 -10 10 0 5" sound="ambience/hum_electric_light.ogg" volume="6"/>
+		<reverb bounds="-10 10 -10 10 0 5" decayTime="1.2" density="0.5" diffusion="0.5"/>
+	</body>
+</map>

@@ -1,0 +1,99 @@
+/* fh_options.nvgt - persistent player preferences.
+ *
+ * Ported from final-hour-client-public/libs/options.py. The original keeps an
+ * encrypted settings blob; offline there is nothing worth hiding, so this is a
+ * plain json file next to the game, which also makes it easy for a player to
+ * inspect or reset.
+ */
+
+#include "fh_math.nvgt"
+#include "fh_paths.nvgt"
+
+string options_path() {
+	return fh_user_file("options.json");
+}
+
+const string DEFAULT_LOCATION_TEMPLATE = "{x}, {y}, {z}. On {tile}. Facing {direction} at {angle} degrees, pitched {pitch} degrees. Leaning {lean} degrees, {balanced}.";
+
+class options_store {
+	private dictionary values;
+
+	void load() {
+		set_defaults();
+		string text = file_get_contents(options_path());
+		if (text.is_empty()) return;
+		var@ parsed = parse_json(text);
+		json_object@ obj = cast<json_object>(parsed);
+		if (@obj == null) return;
+		string[]@ keys = obj.get_keys();
+		for (uint i = 0; i < keys.length(); i++) {
+			var@ v = obj.get(keys[i]);
+			if (@v == null) continue;
+			// Everything is stored as a string and converted on read, which keeps
+			// the file readable and avoids guessing at json number types.
+			values.set(keys[i], string(v));
+		}
+	}
+
+	private void set_defaults() {
+		values.set("hrtf", "1");
+		values.set("sonar", "0");
+		values.set("stream_ambience", "0");
+		values.set("announce_zones", "1");
+		values.set("speak_on_turn", "1");
+		values.set("timestamps", "1");
+		values.set("location_template", DEFAULT_LOCATION_TEMPLATE);
+		values.set("last_map", "maps/offline.map");
+		// Empty means dealt at random each match, as the original does.
+		values.set("character", "");
+		// Overall loudness. May be pushed past 100 to amplify; see MASTER_VOLUME_MAX.
+		values.set("volume_master", "100");
+		values.set("volume_self", "100");
+		values.set("volume_players", "100");
+		values.set("volume_zombies", "100");
+		values.set("volume_world", "100");
+		values.set("volume_ambience", "70");
+		values.set("volume_music", "25");
+		values.set("volume_ui", "100");
+	}
+
+	string get(const string&in key, const string&in fallback = "") const {
+		string v;
+		if (!values.get(key, v)) return fallback;
+		return v;
+	}
+
+	bool get_bool(const string&in key, bool fallback = false) const {
+		string v = get(key, fallback ? "1" : "0");
+		return v == "1" or v.lower() == "true";
+	}
+
+	double get_number(const string&in key, double fallback = 0) const {
+		string v = get(key, "");
+		if (v.is_empty()) return fallback;
+		return parse_double(v);
+	}
+
+	void set(const string&in key, const string&in value) {
+		values.set(key, value);
+	}
+
+	void set_bool(const string&in key, bool value) {
+		values.set(key, value ? "1" : "0");
+	}
+
+	void set_number(const string&in key, double value) {
+		values.set(key, "" + value);
+	}
+
+	bool save() {
+		json_object obj;
+		string[]@ keys = values.get_keys();
+		for (uint i = 0; i < keys.length(); i++) obj.set(keys[i], get(keys[i]));
+		file f;
+		if (!f.open(options_path(), "wb")) return false;
+		f.write(obj.stringify(1, 1));
+		f.close();
+		return true;
+	}
+}

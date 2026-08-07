@@ -1,0 +1,188 @@
+/* fh_selfcheck.nvgt - verifying that an installation is complete.
+ *
+ * Compiling produces an executable, but the sounds, maps and weapon definitions
+ * only travel with it because of the asset pragmas in final_hour.nvgt. This is
+ * the check that they did, and that the game can find them from wherever it was
+ * started: run the game with --check and it reports on its own installation and
+ * exits, touching every kind of file it needs and playing a short match on every
+ * playable map.
+ *
+ * It lives here rather than in tests/ because asset pragmas resolve relative to
+ * the script that carries them, so only the main script can declare them.
+ */
+
+#include "fh_math.nvgt"
+#include "fh_paths.nvgt"
+#include "fh_audio.nvgt"
+#include "fh_map.nvgt"
+#include "fh_map_loader.nvgt"
+#include "fh_objects.nvgt"
+#include "fh_weapons.nvgt"
+#include "fh_entity.nvgt"
+#include "fh_astar.nvgt"
+#include "fh_grenade.nvgt"
+#include "fh_zombie.nvgt"
+#include "fh_game.nvgt"
+#include "fh_camera.nvgt"
+#include "fh_buffer.nvgt"
+#include "fh_keys.nvgt"
+#include "fh_character.nvgt"
+#include "fh_options.nvgt"
+
+/* A spread of the sound paths the game actually asks for, including the
+ * directory form that picks a random variant from a folder. */
+const string[] FH_SAMPLED_SOUNDS = {
+	"ui/kill.ogg", "menu/select.ogg", "rounds/1/start.ogg", "rounds/gameover.ogg",
+	"steps/grass/walk", "steps/carpet/walk", "steps/wood/walk", "steps/metal/walk",
+	"weapons/m1911/fire", "weapons/mp7/reload", "weapons/357_magnum_revolver/dry",
+	"weapons/Fraggrenade/pin.ogg", "weapons/Fraggrenade/explode",
+	"entities/zomby/amb", "entities/zomby/attack", "entities/zomby/death",
+	"entities/hellhound/spawn.ogg", "entities/window/break",
+	"foley/fall/start.ogg", "foley/turn/stop.ogg", "foley/run/start.ogg",
+	"powerups/maxammo/get.ogg", "powerups/instakill/end.ogg",
+	"walls/wallwood.ogg", "ambience/wind1.ogg", "music/3.ogg",
+	"camera/wall.ogg", "death/heartbeat.ogg", "power/flip.ogg", "wallbuy/grab.ogg"
+};
+
+class fh_selfcheck {
+	sound_manager@ audio;
+	weapon_library@ weapons;
+	key_config@ keys;
+	buffer_set@ buffers;
+	int failures = 0;
+
+	void configure(sound_manager@ audio, weapon_library@ weapons, key_config@ keys, buffer_set@ buffers) {
+		@this.audio = audio;
+		@this.weapons = weapons;
+		@this.keys = keys;
+		@this.buffers = buffers;
+	}
+
+	private void check(const string&in what, bool ok) {
+		println((ok ? "  ok   " : "  FAIL ") + what);
+		if (!ok) failures++;
+	}
+
+	/* Returns true if everything the game needs is present and working. */
+	bool run() {
+		println("Final Hour installation check");
+		println("  compiled     = " + SCRIPT_COMPILED);
+		println("  started from = " + cwdir());
+		println("  install root = " + fh_install_root());
+		println("  user root    = " + fh_user_root());
+
+		println("--- shipped files ---");
+		check("data directory", directory_exists(fh_asset("data")));
+		check("maps directory", directory_exists(fh_asset("maps")));
+		check("weapons directory", directory_exists(fh_asset("weapons")));
+		check("default_keyconfig.json", file_exists(fh_asset("default_keyconfig.json")));
+
+		println("--- sound set ---");
+		int missing = 0;
+		for (uint i = 0; i < FH_SAMPLED_SOUNDS.length(); i++) {
+			if (audio.exists(FH_SAMPLED_SOUNDS[i])) continue;
+			println("  FAIL missing sound: " + FH_SAMPLED_SOUNDS[i]);
+			missing++;
+		}
+		check("all " + FH_SAMPLED_SOUNDS.length() + " sampled sound paths resolve", missing == 0);
+		fh_sound@ probe = audio.play_direct("ui/kill.ogg", 0, CAT_UI);
+		check("a sound loads and plays", @probe != null);
+
+		println("--- character voices ---");
+		string[] vocal = { SAY_KILL, SAY_DEATH, SAY_REVIVE, SAY_AMMO_OUT, SAY_GET_WEAPON, SAY_NO_MONEY, SAY_BOX_MOVE };
+		for (uint c = 0; c < FH_CHARACTER_IDS.length(); c++) {
+			int absent = 0;
+			for (uint k = 0; k < vocal.length(); k++) {
+				if (!audio.exists("characters/" + FH_CHARACTER_IDS[c] + "/" + vocal[k])) absent++;
+			}
+			check(character_display_name(FH_CHARACTER_IDS[c]) + " has all " + vocal.length() + " kinds of line", absent == 0);
+		}
+
+		println("--- weapon definitions ---");
+		check("definitions loaded (" + weapons.names.length() + ")", weapons.names.length() >= 20);
+		check("the default loadout exists", weapons.exists("knife") and weapons.exists("357_magnum_revolver") and weapons.exists("mp7"));
+		weapon_stats@ mp7 = weapons.get("mp7");
+		check("mp7 statistics read", @mp7 != null and mp7.damage > 0 and mp7.max_loaded_ammo > 0);
+		check("reload time measured from its sound", @mp7 != null and mp7.reload_ms > 100);
+
+		println("--- the player's own directory ---");
+		// An installation may sit somewhere the player cannot write, so options and
+		// key bindings go to their profile instead. Prove that actually works.
+		check("user directory exists", directory_exists(fh_user_root()));
+		string scratch = fh_user_file("write_check.tmp");
+		bool wrote = false;
+		file probe_file;
+		if (probe_file.open(scratch, "wb")) {
+			probe_file.write("final hour");
+			probe_file.close();
+			wrote = file_get_contents(scratch) == "final hour";
+			file_delete(scratch);
+		}
+		check("options and key bindings can be saved there", wrote);
+
+		println("--- key bindings ---");
+		check("movement and interaction are bound", keys.key_of("move_forward") > 0 and keys.key_of("interact") > 0);
+
+		println("--- maps ---");
+		map_summary@[]@ listed = list_maps(fh_asset("maps"));
+		int playable = 0;
+		for (uint i = 0; i < listed.length(); i++) {
+			if (listed[i].is_public and listed[i].has_zombie_spawns) playable++;
+		}
+		check("maps enumerated (" + listed.length() + " found, " + playable + " playable)", playable >= 1);
+
+		println("--- a short match on each playable map ---");
+		for (uint i = 0; i < listed.length(); i++) {
+			if (!listed[i].is_public or !listed[i].has_zombie_spawns) continue;
+			play_briefly(listed[i].name);
+		}
+
+		println("");
+		if (failures == 0) println("ALL CHECKS PASSED");
+		else println("" + failures + " CHECK(S) FAILED");
+		return failures == 0;
+	}
+
+	/* Loads a map, starts a match and runs it long enough for zombies to spawn and
+	 * start hunting, which touches nearly every asset path the game uses. */
+	private void play_briefly(const string&in name) {
+		map_loader loader;
+		world_map@ map = loader.load(fh_asset("maps/" + name + ".map"), audio);
+		if (@map == null) {
+			println("  FAIL " + name + " would not load: " + loader.error);
+			failures++;
+			return;
+		}
+		fh_player player;
+		player.configure(map, audio, "you");
+		fh_camera camera;
+		camera.configure(map, audio);
+		fh_game game;
+		game.configure(map, audio, weapons, player, buffers);
+		camera.set_focus(player);
+		game.start();
+		player.max_hp = 1000000;
+		player.hp = 1000000;
+		check("  " + name + ": the default loadout was issued", player.weapons.length() == 3);
+		uint64 started = ticks();
+		int spawned = 0;
+		while (ticks() - started < 12000) {
+			wait(5);
+			audio.loop();
+			player.loop();
+			game.loop();
+			if (int(game.zombies.length()) > spawned) spawned = int(game.zombies.length());
+		}
+		bool hunting = false;
+		for (uint i = 0; i < game.zombies.length(); i++) {
+			if (game.zombies[i].has_target) hunting = true;
+		}
+		check("  " + name + ": zombies spawned (" + spawned + ") and are hunting", spawned > 0 and hunting);
+		game.end();
+		camera.stop_map_sources();
+		camera.release();
+		audio.clear();
+		map.destroy_objects();
+		buffers.get("match").clear();
+	}
+}

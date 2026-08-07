@@ -1,0 +1,19 @@
+# Build configuration for Final Hour.
+#
+# NVGT reads this when compiling final_hour.nvgt. It controls how the finished
+# package identifies itself; the assets that go into it are declared with the
+# #pragma asset lines at the top of final_hour.nvgt instead.
+#
+# See the toolkit configuration chapter of the NVGT manual for every available
+# option.
+
+[build]
+product_name = Final Hour
+product_identifier = club.lowerelements.finalhour
+product_version = 1.0
+product_version_semantic = 1.0.0
+
+# Steam Audio (phonon) has to travel with the game, because the sound engine is
+# started with HRTF enabled. The rest of the default exclusions are plugins this
+# game does not use.
+shared_library_excludes = "plist TrueAudioNext GPUUtilities systemd_notify sqlite git2 curl"

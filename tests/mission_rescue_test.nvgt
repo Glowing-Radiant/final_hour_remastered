@@ -1,0 +1,105 @@
+/* Mission rescue test: can every survivor actually be freed and extracted?
+ *
+ * Loads maps/mission_rescue.map, frees each of its survivors by standing next
+ * to them and pressing the interact key (exactly what fh_game.interact()
+ * offers a mission first refusal on), opens the one way out, then stands
+ * where the extraction zone is and lets every survivor path there on its own
+ * - fh_survivor re-requests a route toward wherever the player currently
+ * stands every couple of seconds, so it does not matter that the player got
+ * there by teleporting rather than walking.
+ *
+ * Quick relative to the soak tests: the whole thing is bounded to a minute.
+ */
+
+#include "fh_math.nvgt"
+#include "fh_audio.nvgt"
+#include "fh_map.nvgt"
+#include "fh_map_loader.nvgt"
+#include "fh_objects.nvgt"
+#include "fh_weapons.nvgt"
+#include "fh_entity.nvgt"
+#include "fh_astar.nvgt"
+#include "fh_zombie.nvgt"
+#include "fh_survivor.nvgt"
+#include "fh_missions.nvgt"
+#include "fh_game.nvgt"
+#include "fh_camera.nvgt"
+#include "fh_buffer.nvgt"
+
+sound_manager audio;
+weapon_library weapons;
+buffer_set buffers;
+int failures = 0;
+
+void check(const string&in what, bool ok) {
+	println((ok ? "  ok   " : "  FAIL ") + what);
+	if (!ok) failures++;
+}
+
+void main() {
+	if (!directory_exists("data")) chdir("..");
+	show_window("Final Hour mission rescue test");
+	audio.init(false);
+	audio.set_category_volume(CAT_MUSIC, 0);
+	audio.set_category_volume(CAT_AMBIENCE, 0);
+	weapons.load_all(audio);
+
+	map_loader loader;
+	world_map@ map = loader.load("maps/mission_rescue.map", audio);
+	if (@map == null) {
+		println("MAP LOAD FAILED: " + loader.error);
+		return;
+	}
+	check("map declares itself a rescue mission", map.mission_kind == "rescue");
+	check("map declares three survivors", map.survivor_spawns.length() == 3);
+	map_spawn@ ez = map.get_mission_zone("extraction");
+	check("map declares an extraction zone", @ez != null);
+	if (@ez == null) return;
+
+	fh_player player;
+	player.configure(map, audio, "you");
+	fh_camera camera;
+	camera.configure(map, audio);
+	fh_game game;
+	game.configure(map, audio, weapons, player, buffers);
+	camera.set_focus(player);
+	game.start();
+	player.max_hp = 1000000;
+	player.hp = 1000000;
+
+	fh_rescue_mission mission;
+	mission.configure(game);
+	check("mission configured against this map without failing", !mission.failed);
+	@game.mission = mission;
+
+	// Open the only way out before anyone tries to use it.
+	map_object@[]@ doors = map.get_objects_by_class("entrance");
+	map_door@ d = doors.length() > 0 ? cast<map_door>(doors[0]) : null;
+	if (@d != null) d.open_door();
+	check("the entrance door opens", @d != null and d.open);
+
+	// Free every caged survivor by standing next to them and interacting.
+	for (uint i = 0; i < map.survivor_spawns.length(); i++) {
+		vector p = map.survivor_spawns[i].area.centre;
+		player.move(p.x, p.y, p.z, false);
+		game.interact();
+	}
+
+	// Stand where they need to end up; each one paths to the player's current
+	// position on its own, on its own timer.
+	vector target = ez.area.centre;
+	player.move(target.x, target.y, target.z, false);
+
+	uint64 started = ticks();
+	while (ticks() - started < 60000 and !mission.complete) {
+		wait(5);
+		audio.loop();
+		player.loop();
+		game.loop();
+	}
+	check("all three survivors reach extraction within 60 seconds", mission.complete);
+	println("  summary: " + mission.summary());
+
+	if (failures == 0) println("ALL CHECKS PASSED");
+	else println("" + failures + " CHECK(S) FAILED");
+}

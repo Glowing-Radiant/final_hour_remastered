@@ -1,0 +1,109 @@
+/* Mission research test: does the specimen survive being shot, and can it be
+ * captured and carried to containment?
+ *
+ * Loads maps/mission_research.map, finds the specimen fh_zombie in
+ * game.zombies (it is spawned by fh_research_mission.configure(), tagged
+ * is_specimen, and registered through fh_game.add_zombie() exactly like any
+ * other zombie), forces a lethal hit on it to check take_damage() floors its
+ * hp rather than killing it, weakens it to the capture threshold, subdues it
+ * at close range, then stands at the containment pad and lets it path there
+ * the same way a freed survivor would.
+ */
+
+#include "fh_math.nvgt"
+#include "fh_audio.nvgt"
+#include "fh_map.nvgt"
+#include "fh_map_loader.nvgt"
+#include "fh_objects.nvgt"
+#include "fh_weapons.nvgt"
+#include "fh_entity.nvgt"
+#include "fh_astar.nvgt"
+#include "fh_zombie.nvgt"
+#include "fh_survivor.nvgt"
+#include "fh_missions.nvgt"
+#include "fh_game.nvgt"
+#include "fh_camera.nvgt"
+#include "fh_buffer.nvgt"
+
+sound_manager audio;
+weapon_library weapons;
+buffer_set buffers;
+int failures = 0;
+
+void check(const string&in what, bool ok) {
+	println((ok ? "  ok   " : "  FAIL ") + what);
+	if (!ok) failures++;
+}
+
+void main() {
+	if (!directory_exists("data")) chdir("..");
+	show_window("Final Hour mission research test");
+	audio.init(false);
+	audio.set_category_volume(CAT_MUSIC, 0);
+	audio.set_category_volume(CAT_AMBIENCE, 0);
+	weapons.load_all(audio);
+
+	map_loader loader;
+	world_map@ map = loader.load("maps/mission_research.map", audio);
+	if (@map == null) {
+		println("MAP LOAD FAILED: " + loader.error);
+		return;
+	}
+	check("map declares itself a research mission", map.mission_kind == "research");
+	map_spawn@ pen = map.get_mission_zone("specimen");
+	map_spawn@ containment = map.get_mission_zone("containment");
+	check("map declares a specimen pen", @pen != null);
+	check("map declares a containment pad", @containment != null);
+	if (@pen == null or @containment == null) return;
+
+	fh_player player;
+	player.configure(map, audio, "you");
+	fh_camera camera;
+	camera.configure(map, audio);
+	fh_game game;
+	game.configure(map, audio, weapons, player, buffers);
+	camera.set_focus(player);
+	game.start();
+	player.max_hp = 1000000;
+	player.hp = 1000000;
+
+	fh_research_mission mission;
+	mission.configure(game);
+	check("mission configured against this map without failing", !mission.failed);
+	@game.mission = mission;
+
+	fh_zombie@ specimen = null;
+	for (uint i = 0; i < game.zombies.length(); i++) {
+		if (game.zombies[i].is_specimen) {
+			@specimen = game.zombies[i];
+			break;
+		}
+	}
+	check("the specimen was spawned into the match", @specimen != null);
+	if (@specimen == null) return;
+
+	specimen.take_damage(1000000);
+	check("a hit that would be lethal does not kill the specimen", !specimen.dead);
+	check("its hp floors at the capture threshold instead", specimen.hp == specimen.specimen_capture_threshold);
+
+	vector pp = pen.area.centre;
+	player.move(pp.x, pp.y, pp.z, false);
+	game.interact();
+	check("interacting at close range captures the weakened specimen", specimen.captured);
+
+	vector cp = containment.area.centre;
+	player.move(cp.x, cp.y, cp.z, false);
+
+	uint64 started = ticks();
+	while (ticks() - started < 40000 and !mission.complete) {
+		wait(5);
+		audio.loop();
+		player.loop();
+		game.loop();
+	}
+	check("the captured specimen reaches containment within 40 seconds", mission.complete);
+	println("  summary: " + mission.summary());
+
+	if (failures == 0) println("ALL CHECKS PASSED");
+	else println("" + failures + " CHECK(S) FAILED");
+}

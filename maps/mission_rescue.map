@@ -1,0 +1,92 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+	mission_rescue.map - a rescue mission.
+
+	A sealed warehouse with three survivors caged inside it and zombies already
+	loose in the same room. Free each survivor (walk up to their pen and press
+	the interact key) and lead them out through the south door to the
+	extraction zone in the yard. The mission completes once every survivor has
+	made it there; it never completes on its own, so a slow player can keep
+	working the round curve indefinitely if they want to gather points first.
+
+	Layout. A single room, eighteen tiles from the middle to each wall, with a
+	cage in each of three corners and the fourth corner open. One door lets the
+	player in and back out; there is no other way through the outer wall.
+-->
+<map bounds="-30 30 -30 30 -2 10">
+	<head>
+		<public/>
+		<rounds sounds="1"/>
+		<spawning max="5" interval="1800"/>
+		<mission type="rescue"/>
+	</head>
+	<body>
+		<!-- The yard, and the sky over it. -->
+		<platform bounds="-30 30 -30 30 0 0" type="grass"/>
+		<platform bounds="-30 30 -30 30 1 9" type="air"/>
+		<platform bounds="-30 -30 -30 30 0 8" type="wallbrick"/>
+		<platform bounds="30 30 -30 30 0 8" type="wallbrick"/>
+		<platform bounds="-30 30 -30 -30 0 8" type="wallbrick"/>
+		<platform bounds="-30 30 30 30 0 8" type="wallbrick"/>
+
+		<!-- The warehouse. Sealed but for the one door. -->
+		<platform bounds="-18 18 -18 18 0 0" type="concrete"/>
+		<platform bounds="-17 17 -17 17 1 7" type="air"/>
+		<platform bounds="-18 18 -18 18 8 8" type="wallmetal"/>
+		<platform bounds="-18 -18 -18 18 0 7" type="wallmetal"/>
+		<platform bounds="18 18 -18 18 0 7" type="wallmetal"/>
+		<platform bounds="-18 18 18 18 0 7" type="wallmetal"/>
+		<platform bounds="-18 18 -18 -18 0 7" type="wallmetal"/>
+		<door bounds="-2 2 -18 -18 0 4" walltype="wallmetal" tiletype="concrete" minpoints="0" id="entrance"/>
+
+		<!-- Barricades, so the zombies already loose in the room have a way to
+			keep coming even if the player never opens the door. -->
+		<window position="-18 -2 0" health="500"/>
+		<window position="18 -2 0" health="500"/>
+		<window position="0 18 0" health="500"/>
+
+		<!-- Three cages, one in each of three corners, each open on the side
+			facing the middle of the room. -->
+		<platform bounds="-12 -12 -12 -8 0 4" type="wallgate"/>
+		<platform bounds="-12 -8 -8 -8 0 4" type="wallgate"/>
+		<platform bounds="-8 -8 -12 -8 0 4" type="wallgate"/>
+		<survivor position="-10 -10 0" name="Alex"/>
+
+		<platform bounds="8 8 -12 -8 0 4" type="wallgate"/>
+		<platform bounds="8 12 -8 -8 0 4" type="wallgate"/>
+		<platform bounds="12 12 -12 -8 0 4" type="wallgate"/>
+		<survivor position="10 -10 0" name="Priya"/>
+
+		<platform bounds="-2 -2 8 12 0 4" type="wallgate"/>
+		<platform bounds="-2 2 8 8 0 4" type="wallgate"/>
+		<platform bounds="2 2 8 12 0 4" type="wallgate"/>
+		<survivor position="0 10 0" name="Marcus"/>
+
+		<!-- Zombies are already loose in the room when the door opens. -->
+		<zombieSpawn bounds="-4 4 -4 4 0 0"/>
+		<zombieSpawn bounds="-14 -10 4 8 0 0"/>
+		<zombieSpawn bounds="10 14 4 8 0 0"/>
+
+		<playerSpawn bounds="-3 3 -24 -20 0 0"/>
+
+		<!-- Somewhere to spend points before going in. -->
+		<wallbuy bounds="-6 -5 -24 -24 0 1" weapon_name="mp7" weapon_cost="500" ammo_cost="250"/>
+		<wallbuy bounds="5 6 -24 -24 0 1" weapon_name="shotgun" weapon_cost="1000" ammo_cost="500"/>
+		<platform bounds="-7 -4 -25 -23 0 2" type="wallboard"/>
+		<platform bounds="4 7 -25 -23 0 2" type="wallboard"/>
+
+		<!-- Where the survivors need to end up. -->
+		<missionZone bounds="6 12 -24 -18 0 0" name="extraction"/>
+
+		<!-- Names for the places you can stand. -->
+		<zone bounds="-30 30 -30 30 -2 10">the yard</zone>
+		<zone bounds="-18 18 -18 18 0 7">inside the warehouse</zone>
+		<zone bounds="-2 2 -1 1 0 4">the doorway</zone>
+		<zone bounds="6 12 -24 -18 0 0">the extraction point</zone>
+
+		<!-- Atmosphere. -->
+		<soundSource bounds="-30 30 -30 30 0 9" sound="ambience/wind1.ogg" volume="16"/>
+		<soundSource bounds="-18 18 -18 18 0 7" sound="ambience/hum_electric_light.ogg" volume="10"/>
+		<reverb bounds="-18 18 -18 18 0 7" decayTime="1.7" density="0.6" diffusion="0.6"/>
+	</body>
+</map>

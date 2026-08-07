@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+	mission_lockdown.map - a lockdown mission.
+
+	A small vault at the centre of an open yard, with a barricaded window on
+	each of two sides. Walk in through the south door, find the console at the
+	back and press the interact key to engage the lockdown: from that moment
+	the mission fails the instant any zombie sets foot inside the vault, and
+	succeeds if the timer runs out with the windows still holding (or broken
+	and re-boarded in time - nothing stops a player from repairing a window
+	mid lockdown the ordinary way).
+
+	Layout. The vault is small on purpose: there is nowhere to retreat to once
+	it starts, only two windows to watch and the door you came in by.
+-->
+<map bounds="-40 40 -40 40 -2 10">
+	<head>
+		<public/>
+		<rounds sounds="1"/>
+		<spawning max="6" interval="1500"/>
+		<mission type="lockdown"/>
+	</head>
+	<body>
+		<!-- The yard, and the sky over it. -->
+		<platform bounds="-40 40 -40 40 0 0" type="dirt"/>
+		<platform bounds="-40 40 -40 40 1 9" type="air"/>
+		<platform bounds="-40 -40 -40 40 0 8" type="wallbrick"/>
+		<platform bounds="40 40 -40 40 0 8" type="wallbrick"/>
+		<platform bounds="-40 40 -40 -40 0 8" type="wallbrick"/>
+		<platform bounds="-40 40 40 40 0 8" type="wallbrick"/>
+
+		<!-- The vault. -->
+		<platform bounds="-6 6 -6 6 0 0" type="concrete"/>
+		<platform bounds="-5 5 -5 5 1 6" type="air"/>
+		<platform bounds="-6 6 -6 6 7 7" type="wallmetal"/>
+		<platform bounds="-6 -6 -6 6 0 6" type="wallmetal"/>
+		<platform bounds="6 6 -6 6 0 6" type="wallmetal"/>
+		<platform bounds="-6 6 6 6 0 6" type="wallmetal"/>
+		<platform bounds="-6 6 -6 -6 0 6" type="wallmetal"/>
+		<door bounds="-2 2 -6 -6 0 4" walltype="wallmetal" tiletype="concrete" minpoints="0" id="vault_door"/>
+		<window position="-6 0 0" health="600"/>
+		<window position="6 0 0" health="600"/>
+		<interactable bounds="-1 1 3 5 0 2" id="console">A lockdown console. Press interact to engage it.</interactable>
+
+		<!-- Zombies start well outside the vault, so a lockdown has to survive
+			them actually making the crossing. -->
+		<zombieSpawn bounds="-30 -20 -6 6 0 0"/>
+		<zombieSpawn bounds="20 30 -6 6 0 0"/>
+		<zombieSpawn bounds="-6 6 20 30 0 0"/>
+		<zombieSpawn bounds="-6 6 -30 -20 0 0"/>
+
+		<playerSpawn bounds="-3 3 -16 -12 0 0"/>
+
+		<!-- Somewhere to spend points before locking the door behind you. -->
+		<wallbuy bounds="-6 -5 -18 -18 0 1" weapon_name="mp7" weapon_cost="500" ammo_cost="250"/>
+		<wallbuy bounds="5 6 -18 -18 0 1" weapon_name="ak47" weapon_cost="1500" ammo_cost="600"/>
+		<platform bounds="-7 -4 -19 -17 0 2" type="wallboard"/>
+		<platform bounds="4 7 -19 -17 0 2" type="wallboard"/>
+
+		<!-- Where the mission's own logic looks. -->
+		<missionZone bounds="-5 5 -5 5 0 6" name="lockdown"/>
+		<missionZone position="0 4 0" name="console"/>
+
+		<!-- Names for the places you can stand. -->
+		<zone bounds="-40 40 -40 40 -2 10">the yard</zone>
+		<zone bounds="-6 6 -6 6 0 6">the vault</zone>
+		<zone bounds="-2 2 -1 1 0 4">the vault door</zone>
+
+		<!-- Atmosphere. -->
+		<soundSource bounds="-40 40 -40 40 0 9" sound="ambience/wind1.ogg" volume="16"/>
+		<soundSource bounds="-6 6 -6 6 0 6" sound="ambience/hum_electric_light.ogg" volume="10"/>
+		<reverb bounds="-6 6 -6 6 0 6" decayTime="1.3" density="0.5" diffusion="0.5"/>
+	</body>
+</map>

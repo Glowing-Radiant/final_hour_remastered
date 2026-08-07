@@ -1,0 +1,408 @@
+/* fh_gameplay.nvgt - the keyboard, and what it does.
+ *
+ * Ported from final-hour-client-public/libs/gameplay.py, which is where Final
+ * Hour's controls actually live. The details matter to how the game feels, so
+ * they are reproduced as closely as the two engines allow:
+ *
+ *   - A and D turn rather than strafe, one degree at a time while held, two if
+ *     you are sprinting, and 45 at a time with the snap modifier
+ *   - control with W faces north, with S turns you around
+ *   - Q and E strafe, and you cannot sprint while strafing
+ *   - swimming is three times slower than walking
+ *   - releasing a turn tells you the heading you ended up on
+ */
+
+#include "fh_math.nvgt"
+#include "fh_audio.nvgt"
+#include "fh_map.nvgt"
+#include "fh_entity.nvgt"
+#include "fh_game.nvgt"
+#include "fh_camera.nvgt"
+#include "fh_keys.nvgt"
+#include "fh_buffer.nvgt"
+#include "fh_options.nvgt"
+#include "fh_paths.nvgt"
+#include "speech.nvgt"
+#include "menu.nvgt"
+
+class fh_gameplay {
+	fh_game@ game;
+	fh_player@ player;
+	fh_camera@ camera;
+	key_config@ keys;
+	sound_manager@ audio;
+	buffer_set@ buffers;
+	options_store@ options;
+
+	/* True while the pause menu or a dialog owns the keyboard. */
+	bool suspended = false;
+
+	private bool sprinting = false;
+	private bool can_sprint = true;
+	private bool turning = false;
+	private bool snap_modifier = false;
+	private bool speak_on_turn = true;
+	private timer fps_clock;
+	private int frames = 0;
+	private int last_fps = 0;
+
+	void configure(fh_game@ game, fh_camera@ camera, key_config@ keys, options_store@ options) {
+		@this.game = game;
+		@this.player = game.player;
+		@this.camera = camera;
+		@this.keys = keys;
+		@this.audio = game.audio;
+		@this.buffers = game.buffers;
+		@this.options = options;
+		speak_on_turn = options.get_bool("speak_on_turn", true);
+		camera.sonar = options.get_bool("sonar", false);
+		camera.announce_zones = options.get_bool("announce_zones", true);
+	}
+
+	/* --- the frame ------------------------------------------------------ */
+
+	void loop() {
+		count_frame();
+		audio.loop();
+		player.loop();
+		game.loop();
+		if (suspended) return;
+		read_modifiers();
+		read_held_keys();
+		read_pressed_keys();
+		read_released_keys();
+	}
+
+	private void count_frame() {
+		frames++;
+		if (fps_clock.elapsed < 1000) return;
+		last_fps = frames;
+		frames = 0;
+		fps_clock.restart();
+	}
+
+	private void read_modifiers() {
+		snap_modifier = keys.down("snap_modifier");
+	}
+
+	/* --- movement ------------------------------------------------------- */
+
+	/* Deep water and underwater tiles slow you to a third of your pace. */
+	private double tile_factor() const {
+		return is_water_tile(player.tile) ? 3.0 : 1.0;
+	}
+
+	private bool may_step() const {
+		return player.movement_clock.elapsed >= int64(player.movetime * tile_factor());
+	}
+
+	private bool may_turn() const {
+		return player.turning_clock.elapsed >= int64(player.turntime);
+	}
+
+	private void read_held_keys() {
+		if (player.dead) {
+			// The dead can still shout for help and check the time; they cannot
+			// walk. The interact key is handled in the pressed pass.
+			return;
+		}
+		if (keys.down("run")) start_sprint();
+		if (keys.down("move_forward") and !snap_modifier and may_step()) {
+			player.movement_clock.restart();
+			player.walk(false, false, false, false, false, sprinting ? "run" : "walk");
+		}
+		if (keys.down("move_backward") and !snap_modifier and may_step()) {
+			player.movement_clock.restart();
+			player.walk(true, false, false, false, false, sprinting ? "run" : "walk");
+		}
+		if (keys.down("strafe_left") and may_step()) {
+			player.movement_clock.restart();
+			player.walk(false, true, false, false, false);
+		}
+		if (keys.down("strafe_right") and may_step()) {
+			player.movement_clock.restart();
+			player.walk(false, false, true, false, false);
+		}
+		if (keys.down("move_up") and may_step()) {
+			player.movement_clock.restart();
+			player.walk(false, false, false, true, false, sprinting ? "run" : "walk");
+		}
+		if (keys.down("move_down") and may_step()) {
+			player.movement_clock.restart();
+			player.walk(false, false, false, false, true, sprinting ? "run" : "walk");
+		}
+		if (keys.down("move_left") and !snap_modifier and may_turn()) {
+			player.turning_clock.restart();
+			turning = true;
+			player.face(player.hfacing - (sprinting ? 2 : 1), player.vfacing, player.bfacing);
+			if (player.hfacing % 45 == 0) speak(direction_name(player.hfacing));
+		}
+		if (keys.down("move_right") and !snap_modifier and may_turn()) {
+			player.turning_clock.restart();
+			turning = true;
+			player.face(player.hfacing + (sprinting ? 2 : 1), player.vfacing, player.bfacing);
+			if (player.hfacing % 45 == 0) speak(direction_name(player.hfacing));
+		}
+		if (keys.down("pitch_up") and !snap_modifier and may_turn()) {
+			player.turning_clock.restart();
+			turning = true;
+			if (player.vfacing < 90) player.face(player.hfacing, player.vfacing + 1, player.bfacing);
+		}
+		if (keys.down("pitch_down") and !snap_modifier and may_turn()) {
+			player.turning_clock.restart();
+			turning = true;
+			if (player.vfacing > -90) player.face(player.hfacing, player.vfacing - 1, player.bfacing);
+		}
+		if (keys.down("fire_weapon")) game.fire(true);
+	}
+
+	private void read_pressed_keys() {
+		if (keys.pressed("interact")) game.interact();
+		if (player.dead) {
+			read_status_keys();
+			read_buffer_keys();
+			return;
+		}
+		// The snap modifier turns the movement keys into instant reorientation,
+		// which is how you line up on a corridor quickly.
+		if (snap_modifier) {
+			if (keys.pressed("move_forward")) {
+				player.face(0, 0, 0);
+				finish_turn();
+			}
+			if (keys.pressed("move_backward")) {
+				player.face(player.hfacing + 180, 0, player.bfacing);
+				finish_turn();
+			}
+			if (keys.pressed("move_left")) {
+				player.face(snap_angle(player.hfacing - 45), player.vfacing, player.bfacing);
+				finish_turn();
+			}
+			if (keys.pressed("move_right")) {
+				player.face(snap_angle(player.hfacing + 45), player.vfacing, player.bfacing);
+				finish_turn();
+			}
+			if (keys.pressed("pitch_up") and player.vfacing <= 45) {
+				player.face(player.hfacing, player.vfacing + 45, player.bfacing);
+				finish_pitch();
+			}
+			if (keys.pressed("pitch_down") and player.vfacing >= -45) {
+				player.face(player.hfacing, player.vfacing - 45, player.bfacing);
+				finish_pitch();
+			}
+		} else {
+			if (keys.pressed("move_left") or keys.pressed("move_right") or keys.pressed("pitch_up") or keys.pressed("pitch_down")) {
+				audio.play_direct("foley/turn/start.ogg", 100, CAT_SELF);
+			}
+		}
+		if (keys.pressed("strafe_left") or keys.pressed("strafe_right")) {
+			// You cannot sprint sideways; the original stops the sprint outright.
+			can_sprint = false;
+			stop_sprint();
+		}
+		if (keys.pressed("reset_pitch")) {
+			player.face(player.hfacing, 0, player.bfacing);
+			audio.play_direct("foley/turn/stop.ogg", 100, CAT_SELF);
+			speak("You now have a pitch of 0 degrees.");
+		}
+		if (keys.pressed("reset_bank")) {
+			player.face(player.hfacing, player.vfacing, 0);
+			audio.play_direct("foley/turn/stop.ogg", 100, CAT_SELF);
+			speak("You are now standing up straight.");
+		}
+		if (keys.pressed("fire_weapon")) game.fire(false);
+		if (keys.pressed("reload_weapon")) game.reload();
+		if (key_pressed(KEY_1)) player.switch_weapon(0);
+		if (key_pressed(KEY_2)) player.switch_weapon(1);
+		if (key_pressed(KEY_3)) player.switch_weapon(2);
+		if (keys.pressed("check_ammo")) speak_ammo();
+		if (keys.pressed("check_reserves")) speak_reserves();
+		if (keys.pressed("open_inventory")) open_inventory();
+		read_status_keys();
+		read_buffer_keys();
+		if (key_pressed(KEY_F4)) toggle_sonar();
+	}
+
+	private void read_status_keys() {
+		if (keys.pressed("speak_location")) speak(game.describe_location(options.get("location_template", DEFAULT_LOCATION_TEMPLATE)));
+		if (keys.pressed("speak_zone")) {
+			string zone = camera.zone;
+			speak(zone.is_empty() ? "Nowhere in particular." : zone);
+		}
+		if (keys.pressed("check_health")) speak("" + int(player.hp) + " health remaining.");
+		if (keys.pressed("check_stats")) speak(game.describe_stats());
+		// Shift widens the sweep, for when you are stood in the open watching
+		// something come at you from across the map.
+		if (keys.pressed("player_radar")) speak(game.describe_radar((keyboard_modifiers & KEYMOD_SHIFT) != 0 ? 60 : 5));
+		if (keys.pressed("speak_fps")) speak("" + last_fps + " frames per second.");
+	}
+
+	private void read_buffer_keys() {
+		if (@buffers == null) return;
+		bool shift = (keyboard_modifiers & KEYMOD_SHIFT) != 0;
+		if (keys.pressed("move_left_in_buffer")) {
+			message_buffer@ b = buffers.active;
+			if (@b != null) speak_or_edge(shift ? b.jump_first() : b.move(-1));
+		}
+		if (keys.pressed("move_right_in_buffer")) {
+			message_buffer@ b = buffers.active;
+			if (@b != null) speak_or_edge(shift ? b.jump_last() : b.move(1));
+		}
+		if (keys.pressed("cycle_buffer_left")) speak_or_edge(buffers.cycle(-1));
+		if (keys.pressed("cycle_buffer_right")) speak_or_edge(buffers.cycle(1));
+		if (keys.pressed("mute_current_buffer")) {
+			message_buffer@ b = buffers.active;
+			if (@b == null) return;
+			b.muted = !b.muted;
+			speak(b.name + (b.muted ? " muted." : " unmuted."));
+		}
+		if (keys.pressed("export_buffers")) export_buffers();
+	}
+
+	private void speak_or_edge(const string&in text) {
+		if (text.is_empty()) {
+			audio.play_direct("ui/maperror.ogg", 60, CAT_UI);
+			return;
+		}
+		speak(text);
+	}
+
+	private void read_released_keys() {
+		if (keys.released("move_left") or keys.released("move_right")) finish_turn();
+		if (keys.released("pitch_up") or keys.released("pitch_down")) finish_pitch();
+		if (keys.released("run")) stop_sprint();
+		if (keys.released("strafe_left") or keys.released("strafe_right")) can_sprint = true;
+	}
+
+	/* --- sprinting and turning ------------------------------------------ */
+
+	private void start_sprint() {
+		if (sprinting or !can_sprint) return;
+		sprinting = true;
+		player.movetime = player.runtime;
+		audio.play_direct("foley/run/start.ogg", 100, CAT_SELF);
+	}
+
+	private void stop_sprint() {
+		if (!sprinting) return;
+		sprinting = false;
+		player.movetime = player.walktime;
+		audio.play_direct("foley/run/stop.ogg", 100, CAT_SELF);
+	}
+
+	private void finish_turn() {
+		if (!turning and !snap_modifier) return;
+		turning = false;
+		audio.play_direct("foley/turn/stop.ogg", 100, CAT_SELF);
+		if (speak_on_turn) speak("Turned to " + int(player.hfacing) + " degrees.");
+	}
+
+	private void finish_pitch() {
+		turning = false;
+		audio.play_direct("foley/turn/stop.ogg", 100, CAT_SELF);
+		speak("Pitched to " + int(player.vfacing) + " degrees.");
+	}
+
+	/* --- readouts ------------------------------------------------------- */
+
+	private void speak_ammo() {
+		fh_weapon@ w = player.active_weapon;
+		if (@w == null) {
+			speak("You have nothing in your hands.");
+			return;
+		}
+		if (w.melee) {
+			speak(display(w) + ", no ammunition needed.");
+			return;
+		}
+		speak("" + int(w.ammo) + " of " + int(w.max_ammo) + " loaded.");
+	}
+
+	private void speak_reserves() {
+		fh_weapon@ w = player.active_weapon;
+		if (@w == null) {
+			speak("You have nothing in your hands.");
+			return;
+		}
+		if (w.melee) {
+			speak(display(w) + ", no ammunition needed.");
+			return;
+		}
+		speak("" + int(w.reserved_ammo) + " in reserve.");
+	}
+
+	private string display(fh_weapon@ w) const {
+		if (@game.library == null) return w.name;
+		return game.library.display_name(w.name);
+	}
+
+	/* The inventory. As in the original this is where grenades live: choosing one
+	 * pulls its pin, and from then on the fuse is burning whether or not you
+	 * manage to throw it with the interact key. */
+	private void open_inventory() {
+		if (player.dead) return;
+		menu m;
+		m.sounds_prefix = "data/menu/";
+		m.click_sound = "move.ogg";
+		m.select_sound = "select.ogg";
+		m.open_sound = "open.ogg";
+		m.close_sound = "close.ogg";
+		m.edge_sound = "move.ogg";
+		m.focus_first_item = true;
+		m.intro_text = "Inventory";
+		for (uint i = 0; i < player.weapons.length(); i++) {
+			fh_weapon@ w = player.weapons[i];
+			string entry = display(w);
+			if (!w.melee) entry += ", " + int(w.ammo) + " loaded, " + int(w.reserved_ammo) + " in reserve";
+			if (int(i) == player.active_slot) entry += ", in hand";
+			m.add_item(entry, "weapon" + i);
+		}
+		if (game.grenades_left > 0) m.add_item("Frag grenades, " + game.grenades_left, "grenade");
+		for (uint i = 0; i < player.perks.length(); i++) {
+			if (player.perks[i].is_empty()) continue;
+			m.add_item(perk_display_name(player.perks[i]) + ", " + perk_description(player.perks[i]), "perk" + i);
+		}
+		m.add_item("" + int(player.points) + " points", "points");
+		if (@player.character != null) m.add_item("You are " + player.character.display_name, "character");
+		m.add_item("Close", "close");
+		suspended = true;
+		m.run();
+		suspended = false;
+		string id = m.selected_item_id;
+		if (id == "grenade") {
+			if (!game.arm_grenade()) speak("You cannot use a grenade right now.");
+			else speak("Press " + keys.key_name_of("interact") + " to throw it.", false);
+			return;
+		}
+		if (id.starts_with("weapon")) {
+			int slot = int(parse_int(id.substr(6)));
+			player.switch_weapon(slot);
+		}
+	}
+
+	private void toggle_sonar() {
+		camera.sonar = !camera.sonar;
+		camera.reset_sonar_memory();
+		options.set_bool("sonar", camera.sonar);
+		options.save();
+		speak(camera.sonar ? "Sonar enabled." : "Sonar disabled.");
+	}
+
+	private void export_buffers() {
+		if (@buffers == null) return;
+		string text = buffers.export_all();
+		if (text.is_empty()) {
+			speak("There is nothing to export.");
+			return;
+		}
+		string path = fh_user_file("final_hour_messages.txt");
+		file f;
+		if (!f.open(path, "wb")) {
+			speak("Could not write the message log.");
+			return;
+		}
+		f.write(text);
+		f.close();
+		speak("Messages exported to " + path + ".");
+	}
+}

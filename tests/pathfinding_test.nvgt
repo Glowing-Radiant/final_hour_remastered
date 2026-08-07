@@ -1,0 +1,45 @@
+#include "fh_math.nvgt"
+#include "fh_audio.nvgt"
+#include "fh_map.nvgt"
+#include "fh_map_loader.nvgt"
+#include "fh_objects.nvgt"
+#include "fh_weapons.nvgt"
+#include "fh_entity.nvgt"
+#include "fh_astar.nvgt"
+#include "fh_zombie.nvgt"
+#include "fh_game.nvgt"
+#include "fh_buffer.nvgt"
+sound_manager audio;
+void main() {
+	// Tests live in tests/, but the game's data, maps and weapon definitions are
+	// addressed relative to the project root, so step up if we started below it.
+	if (!directory_exists("data")) chdir("..");
+	show_window("astar bench");
+	audio.init(false);
+	map_loader loader;
+	world_map@ map = loader.load("maps/offline.map", audio);
+	fh_astar pf;
+	pf.configure(map);
+	// unreachable: outside the sealed building to inside it
+	uint64 t = ticks();
+	vector[]@ p = pf.find_now(-16, -6, 0, 0, -6, 0);
+	println("unreachable: " + p.length() + " nodes, expanded " + pf.nodes_expanded + ", " + (ticks() - t) + "ms");
+	// reachable: outside to just outside a window
+	t = ticks();
+	@p = pf.find_now(-16, -6, 0, -13, -8, 0);
+	println("short: " + p.length() + " nodes, expanded " + pf.nodes_expanded + ", " + (ticks() - t) + "ms");
+	// long way round the yard
+	t = ticks();
+	@p = pf.find_now(-16, -6, 0, 20, 8, 0);
+	println("long: " + p.length() + " nodes, expanded " + pf.nodes_expanded + ", " + (ticks() - t) + "ms");
+	// repeat the unreachable one ten times
+	t = ticks();
+	for (int i = 0; i < 10; i++) pf.find_now(-16, -6, 0, 0, -6, 0);
+	println("10 unreachable: " + (ticks() - t) + "ms");
+	// raw tile lookup cost
+	t = ticks();
+	int solid = 0;
+	for (int i = 0; i < 200000; i++) if (map.is_unwalkable(i % 60 - 30, (i / 60) % 60 - 30, 0)) solid++;
+	println("200k is_unwalkable: " + (ticks() - t) + "ms (" + solid + " solid)");
+	println("DONE");
+}

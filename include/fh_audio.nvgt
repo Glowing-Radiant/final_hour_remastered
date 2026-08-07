@@ -1,0 +1,444 @@
+/* fh_audio.nvgt - Final Hour's audio layer.
+ *
+ * The python client leaned on cyal/OpenAL with hand rolled soundgroups. NVGT has
+ * its own spatial audio engine, so this is a reimplementation rather than a line
+ * by line port, but it preserves the behaviour the game and its sound assets
+ * expect:
+ *
+ *   - sound paths may name a directory, in which case a random file inside it is
+ *     played (that is how "weapons/m1911/fire/" produces fire-01..06.ogg)
+ *   - volumes are given in percent, as in the original data files
+ *   - sounds are grouped into categories so the player can mix them
+ *   - box shaped sound sources pan from their nearest edge, so a river running
+ *     the length of the map sounds like a river rather than a point
+ *
+ * Positioning uses the engine's own listener rather than simulating one.
+ * NVGT's default listener faces (0, 1, 0) with world up (0, 0, 1), which is
+ * exactly Final Hour's convention of positive y north and positive z up, so
+ * game coordinates can be handed to the engine unchanged.
+ */
+
+#include "fh_math.nvgt"
+#include "fh_paths.nvgt"
+
+/* Sound categories. Each gets its own mixer so volumes can be adjusted
+ * independently and so reverb can be applied to the world without drowning the
+ * interface. */
+const string CAT_SELF = "self";       // the local player's own body and weapon
+const string CAT_PLAYERS = "players"; // other players
+const string CAT_ZOMBIES = "zombies"; // zombies and other entities
+const string CAT_WORLD = "world";     // map sounds, impacts, doors, machines
+const string CAT_AMBIENCE = "ambience";
+const string CAT_MUSIC = "music";
+const string CAT_UI = "ui";           // menus, announcements, earcons
+
+const string[] FH_SOUND_CATEGORIES = { CAT_SELF, CAT_PLAYERS, CAT_ZOMBIES, CAT_WORLD, CAT_AMBIENCE, CAT_MUSIC, CAT_UI };
+
+/* How close a sound has to be before distance stops making it quieter.
+ *
+ * At one tile, distance starts telling you something immediately, which is what you
+ * want in a game played by ear: the difference between a zombie one tile away and
+ * three is information. Widening this holds near sounds at full volume and flattens
+ * exactly those cues, so it is a knob to turn only for a reason. */
+const double SOUND_MIN_DISTANCE = 1.0;
+
+/* Looking straight up or down would leave the listener's forward vector
+ * parallel to world up, which gives the spatialiser no way to work out left
+ * from right. Aiming still uses the true pitch; only the ears are limited. */
+const double LISTENER_MAX_PITCH = 85.0;
+
+/* How loud the master control is allowed to go. 100 percent is unity - the level
+ * the sound files were mastered at - and the whole chain sits at unity by default,
+ * so at 100 percent the game is as loud as its sound files were mastered. 200
+ * percent is +6 dB, for anyone whose output is quiet for reasons outside the game.
+ * NVGT has no limiter node, and a fair number of these files already peak at or
+ * above full scale, so anything above unity will clip; hence unity as the default. */
+const double MASTER_VOLUME_MAX = 200;
+
+/* Converts a percent volume, as used throughout the original game data, into the
+ * decibel value NVGT wants. 100 percent is unity; above that amplifies. */
+float percent_to_db(double percent) {
+	if (percent <= 0) return -100.0;
+	if (percent == 100) return 0.0;
+	double db = 20.0 * log10(percent / 100.0);
+	if (db < -100.0) db = -100.0;
+	return float(db);
+}
+
+double db_to_percent(float db) {
+	if (db <= -100.0) return 0;
+	return pow(10.0, db / 20.0) * 100.0;
+}
+
+double clampd(double value, double low, double high) {
+	if (value < low) return low;
+	if (value > high) return high;
+	return value;
+}
+
+/* A single playing sound.
+ *
+ * Sounds may follow a moving object (an entity's footsteps), sit at a fixed
+ * point, or cover a box, in which case the effective source position is the
+ * point of the box nearest the listener. */
+class fh_sound {
+	sound@ handle;
+	string path;
+	bool looping = false;
+	/* False for the local player's own sounds and interface earcons, which
+	 * should sit in the centre of the head rather than out in the world. */
+	bool spatial = true;
+	bool destroyed = false;
+	vector position;
+	/* Box extents around position; all zero for a point source. */
+	double range_west = 0, range_east = 0, range_south = 0, range_north = 0, range_down = 0, range_up = 0;
+	bool boxed = false;
+	double volume = 100;
+	/* One shots are reaped when they finish; loops live until destroyed. */
+	bool transient = true;
+	/* Marks a one shot that must outlive whatever spawned it, so that a death
+	 * cry is not cut off when the entity is removed. */
+	bool detached = false;
+
+	bool get_playing() const property {
+		return @handle != null and handle.playing;
+	}
+
+	void set_position(double x, double y, double z) {
+		position.x = float(x);
+		position.y = float(y);
+		position.z = float(z);
+		if (@handle != null and spatial and !boxed) handle.set_position_3d(position);
+	}
+
+	void set_box(double minx, double maxx, double miny, double maxy, double minz, double maxz) {
+		position.x = float((minx + maxx) / 2.0);
+		position.y = float((miny + maxy) / 2.0);
+		position.z = float((minz + maxz) / 2.0);
+		range_west = position.x - minx;
+		range_east = maxx - position.x;
+		range_south = position.y - miny;
+		range_north = maxy - position.y;
+		range_down = position.z - minz;
+		range_up = maxz - position.z;
+		boxed = range_west > 0 or range_east > 0 or range_south > 0 or range_north > 0 or range_down > 0 or range_up > 0;
+	}
+
+	void set_volume_percent(double percent) {
+		volume = percent;
+		if (@handle != null) handle.volume = percent_to_db(percent);
+	}
+
+	void stop() {
+		if (@handle != null) handle.stop();
+	}
+
+	/* Stops the sound and lets go of it.
+	 *
+	 * Note that this deliberately does not call close(): stopping and releasing
+	 * the handle is enough, and closing a sound by hand while the audio thread is
+	 * mixing has proved able to take the process down. One shots are released
+	 * every frame, so this happens constantly. */
+	void destroy() {
+		destroyed = true;
+		if (@handle != null) {
+			handle.stop();
+			@handle = null;
+		}
+	}
+
+	/* Only boxed sounds need per frame attention: the engine handles ordinary
+	 * point sources by itself once the listener is up to date. */
+	void update(const vector&in listener) {
+		if (@handle == null or !handle.active or !spatial or !boxed) return;
+		vector effective = position;
+		double west = position.x - range_west, east = position.x + range_east;
+		double south = position.y - range_south, north = position.y + range_north;
+		double down = position.z - range_down, up = position.z + range_up;
+		effective.x = float(clampd(listener.x, west, east));
+		effective.y = float(clampd(listener.y, south, north));
+		effective.z = float(clampd(listener.z, down, up));
+		handle.set_position_3d(effective);
+	}
+}
+
+class sound_manager {
+	mixer@ master;
+	private dictionary category_mixers;
+	private dictionary category_volumes;
+
+	private fh_sound@[] active;
+	/* Cache of directory listings, so that picking a random gunshot variant
+	 * does not touch the disk on every trigger pull. */
+	private dictionary folder_cache;
+
+	vector listener;
+	double listener_facing = 0;
+	double listener_pitch = 0;
+	double max_distance = 60;
+	/* Set from the options screen; when true, ambience and music are read from
+	 * disk instead of being held in memory. */
+	bool stream_ambience = false;
+
+	private audio_engine@ engine;
+	private reverb3d@ world_reverb;
+	private audio_freeverb_node@ freeverb;
+
+	bool init(bool hrtf = true) {
+		@engine = sound_default_engine;
+		@master = mixer();
+		set_sound_global_hrtf(hrtf);
+		for (uint i = 0; i < FH_SOUND_CATEGORIES.length(); i++) {
+			mixer@ m = mixer();
+			m.set_mixer(master);
+			category_mixers.set(FH_SOUND_CATEGORIES[i], @m);
+			category_volumes.set(FH_SOUND_CATEGORIES[i], double(100));
+		}
+		set_listener(0, 0, 0, 0, 0);
+		return true;
+	}
+
+	mixer@ get_category(const string&in name) {
+		mixer@ m = null;
+		category_mixers.get(name, @m);
+		if (@m == null) return master;
+		return m;
+	}
+
+	double get_category_volume(const string&in name) {
+		double v = 100;
+		category_volumes.get(name, v);
+		return v;
+	}
+
+	void set_category_volume(const string&in name, double percent) {
+		percent = clampd(percent, 0, 100);
+		category_volumes.set(name, percent);
+		mixer@ m = get_category(name);
+		if (@m != null) m.volume = percent_to_db(percent);
+	}
+
+	void set_hrtf(bool enabled) {
+		set_sound_global_hrtf(enabled);
+	}
+
+	/* Overall loudness, applied to everything at once. May exceed 100 percent, in
+	 * which case it amplifies; see MASTER_VOLUME_MAX. */
+	void set_master_volume(double percent) {
+		percent = clampd(percent, 0, MASTER_VOLUME_MAX);
+		master_percent = percent;
+		if (@master != null) master.volume = percent_to_db(percent);
+	}
+
+	double get_master_volume() const property {
+		return master_percent;
+	}
+
+	private double master_percent = 100;
+
+	/* Resolves a game sound path into a concrete file.
+	 *
+	 * Accepts "ui/kill.ogg", "weapons/m1911/fire" and "weapons/m1911/fire/"
+	 * equally; when the path names a directory, a random file inside it is
+	 * chosen, which is how the original game gets its variation. */
+	string resolve(const string&in game_path) {
+		string p = game_path;
+		while (p.ends_with("/") or p.ends_with("\\")) p = p.substr(0, p.length() - 1);
+		if (p.is_empty()) return "";
+		string full = fh_asset("data/") + p;
+		if (file_exists(full)) return full;
+		string[]@ entries = null;
+		if (folder_cache.exists(full)) {
+			folder_cache.get(full, @entries);
+		} else {
+			string[] usable;
+			if (directory_exists(full)) {
+				string[]@ found = find_files(full + "/*");
+				for (uint i = 0; i < found.length(); i++) {
+					if (found[i].starts_with(".")) continue;
+					usable.insert_last(full + "/" + found[i]);
+				}
+			}
+			@entries = usable;
+			folder_cache.set(full, @entries);
+		}
+		if (@entries == null or entries.length() == 0) return "";
+		if (entries.length() == 1) return entries[0];
+		return entries[random(0, int(entries.length()) - 1)];
+	}
+
+	/* True if a sound path resolves to anything playable. Used where the
+	 * original checked os.path.exists, for example falling back from run to
+	 * walk footsteps on tiles that have no running variant. */
+	bool exists(const string&in game_path) {
+		return !resolve(game_path).is_empty();
+	}
+
+	private fh_sound@ make(const string&in game_path, bool streamed, const string&in category, double volume, double pitch) {
+		string chosen = resolve(game_path);
+		if (chosen.is_empty()) return null;
+		fh_sound s;
+		@s.handle = sound();
+		bool loaded = streamed ? s.handle.stream(chosen) : s.handle.load(chosen);
+		if (!loaded) return null;
+		s.path = chosen;
+		s.handle.set_mixer(get_category(category));
+		s.handle.volume = percent_to_db(volume);
+		s.volume = volume;
+		if (pitch != 100) s.handle.pitch = float(pitch);
+		return s;
+	}
+
+	/* Plays a sound at a world position. */
+	fh_sound@ play_3d(const string&in game_path, double x, double y, double z, bool looping = false, double volume = 100, const string&in category = CAT_WORLD, double pitch = 100) {
+		fh_sound@ s = make(game_path, false, category, volume, pitch);
+		if (@s == null) return null;
+		s.looping = looping;
+		s.transient = !looping;
+		s.handle.rolloff = 1.0;
+		s.handle.min_distance = float(SOUND_MIN_DISTANCE);
+		s.handle.max_distance = float(max_distance);
+		s.set_position(x, y, z);
+		attach_reverb(s);
+		start(s, looping);
+		return s;
+	}
+
+	/* Plays a sound spread over a box, panning from whichever edge is nearest
+	 * the listener. This is the map's soundSource element. */
+	fh_sound@ play_box(const string&in game_path, double minx, double maxx, double miny, double maxy, double minz, double maxz, bool looping = true, double volume = 100, const string&in category = CAT_AMBIENCE) {
+		fh_sound@ s = make(game_path, stream_ambience, category, volume, 100);
+		if (@s == null) return null;
+		s.looping = looping;
+		s.transient = false;
+		s.handle.rolloff = 1.0;
+		s.handle.min_distance = float(SOUND_MIN_DISTANCE);
+		s.handle.max_distance = float(max_distance);
+		s.set_box(minx, maxx, miny, maxy, minz, maxz);
+		s.update(listener);
+		attach_reverb(s);
+		start(s, looping);
+		return s;
+	}
+
+	/* Plays a sound with no position: the local player's own footsteps, their
+	 * own gun, interface earcons, round announcements. */
+	fh_sound@ play_direct(const string&in game_path, double volume = 100, const string&in category = CAT_SELF, bool looping = false, double pitch = 100) {
+		fh_sound@ s = make(game_path, false, category, volume, pitch);
+		if (@s == null) return null;
+		s.looping = looping;
+		s.spatial = false;
+		s.transient = !looping;
+		s.handle.spatialization_enabled = false;
+		start(s, looping);
+		return s;
+	}
+
+	/* A non positional loop read from disk, used for zone ambience and music. */
+	fh_sound@ stream_direct(const string&in game_path, double volume = 100, const string&in category = CAT_AMBIENCE, bool looping = true) {
+		fh_sound@ s = make(game_path, true, category, volume, 100);
+		if (@s == null) return null;
+		s.looping = looping;
+		s.spatial = false;
+		s.transient = false;
+		s.handle.spatialization_enabled = false;
+		start(s, looping);
+		return s;
+	}
+
+	/* A one shot at a position that outlives whatever spawned it. The original
+	 * calls this play_unbound and uses it for bullet impacts and death cries. */
+	fh_sound@ play_unbound(const string&in game_path, double x, double y, double z, double volume = 100, const string&in category = CAT_WORLD) {
+		fh_sound@ s = play_3d(game_path, x, y, z, false, volume, category);
+		if (@s != null) s.detached = true;
+		return s;
+	}
+
+	private void start(fh_sound@ s, bool looping) {
+		if (looping) s.handle.play_looped();
+		else s.handle.play();
+		active.insert_last(s);
+	}
+
+	void set_listener(double x, double y, double z, double facing, double pitch = 0) {
+		listener.x = float(x);
+		listener.y = float(y);
+		listener.z = float(z);
+		listener_facing = facing;
+		listener_pitch = pitch;
+		if (@engine == null) return;
+		engine.set_listener_position(0, listener);
+		vector forward = fh_move(0, 0, 0, facing, clampd(pitch, -LISTENER_MAX_PITCH, LISTENER_MAX_PITCH));
+		engine.set_listener_direction(0, forward);
+		engine.set_listener_world_up(0, vector(0, 0, 1));
+		for (uint i = 0; i < active.length(); i++) active[i].update(listener);
+	}
+
+	/* Drops finished one shots. Call once per frame. */
+	void loop() {
+		for (int i = int(active.length()) - 1; i >= 0; i--) {
+			fh_sound@ s = active[i];
+			if (s.destroyed) {
+				active.remove_at(uint(i));
+				continue;
+			}
+			if (s.transient and @s.handle != null and !s.handle.playing) {
+				s.destroy();
+				active.remove_at(uint(i));
+			}
+		}
+	}
+
+	uint get_active_count() const property {
+		return active.length();
+	}
+
+	/* Switches the reverb applied to positional sounds. A decay time of zero
+	 * clears it. Parameters mirror the map's reverb element. */
+	void set_reverb(double decay_time, double density, double diffusion, double gain) {
+		if (decay_time <= 0) {
+			@world_reverb = null;
+			@freeverb = null;
+			reapply_reverb();
+			return;
+		}
+		@freeverb = audio_freeverb_node();
+		// The original maps carry OpenAL EFX parameters; freeverb is the closest
+		// thing NVGT offers, so these are approximations tuned to sound similar
+		// rather than exact translations.
+		freeverb.room_size = float(clampd(decay_time / 4.0, 0.05, 0.98));
+		freeverb.damping = float(1.0 - clampd(density, 0.0, 1.0) * 0.8);
+		freeverb.width = float(clampd(diffusion, 0.05, 1.0));
+		freeverb.input_width = float(clampd(diffusion, 0.05, 1.0) * 0.5);
+		freeverb.wet = float(clampd(gain, 0.05, 1.0));
+		@world_reverb = reverb3d(freeverb);
+		world_reverb.max_audible_distance = 100000;
+		world_reverb.max_volume_distance = 100000;
+		reapply_reverb();
+	}
+
+	bool get_has_reverb() const property {
+		return @world_reverb != null;
+	}
+
+	private void attach_reverb(fh_sound@ s) {
+		if (@s == null or @s.handle == null or @world_reverb == null) return;
+		@s.handle.reverb3d = world_reverb;
+	}
+
+	private void reapply_reverb() {
+		for (uint i = 0; i < active.length(); i++) {
+			fh_sound@ s = active[i];
+			if (@s.handle == null or !s.spatial) continue;
+			@s.handle.reverb3d = world_reverb;
+		}
+	}
+
+	/* Stops and forgets everything. Used when leaving a match. */
+	void clear() {
+		for (int i = int(active.length()) - 1; i >= 0; i--) {
+			active[i].destroy();
+			active.remove_at(uint(i));
+		}
+	}
+}

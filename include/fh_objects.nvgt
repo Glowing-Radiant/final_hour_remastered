@@ -1,0 +1,278 @@
+/* fh_objects.nvgt - the things in a map you can interact with.
+ *
+ * Ported from final-hour-server-public/libs/objects/ (window, power_switch,
+ * perk_machine) and libs/world_map/elements/ (door, wallbuy, interactable).
+ * The map_object base class lives in fh_map.nvgt so that world_map can hold a
+ * list of them; everything here derives from it.
+ *
+ * Each object decides for itself whether the player is close enough to use it
+ * and what happens when they do, which keeps the interact key in the gameplay
+ * loop down to "find the nearest thing in range and poke it".
+ */
+
+#include "fh_map.nvgt"
+#include "fh_audio.nvgt"
+
+/* Perks, from libs/perks/ on the server. A player has four slots. */
+const string PERK_JUGGERNOG = "juggernog";
+const string PERK_QUICK_REVIVE = "quick_revive";
+const string PERK_DOUBLE_TAP = "double_tap_root_beer";
+const string PERK_SPEED_COLA = "speed_cola";
+
+const string[] FH_PERK_NAMES = { PERK_JUGGERNOG, PERK_QUICK_REVIVE, PERK_DOUBLE_TAP, PERK_SPEED_COLA };
+
+string perk_display_name(const string&in perk) {
+	if (perk == PERK_JUGGERNOG) return "Juggernog";
+	if (perk == PERK_QUICK_REVIVE) return "Quick Revive";
+	if (perk == PERK_DOUBLE_TAP) return "Double Tap Root Beer";
+	if (perk == PERK_SPEED_COLA) return "Speed Cola";
+	return perk;
+}
+
+string perk_description(const string&in perk) {
+	if (perk == PERK_JUGGERNOG) return "increases your health by 150";
+	if (perk == PERK_QUICK_REVIVE) return "halves your revive time, and lets you revive yourself in a solo match";
+	if (perk == PERK_DOUBLE_TAP) return "doubles your rate of fire";
+	if (perk == PERK_SPEED_COLA) return "shortens your reloads";
+	return "";
+}
+
+/* A door that opens for points, turning its wall into a floor and optionally
+ * switching on whatever shares its activates class. */
+class map_door : map_object {
+	string walltype = "wall";
+	string tiletype = "concrete";
+	double minpoints = 0;
+	string activates;
+	bool open = false;
+
+	/* Doors reach a little further than other objects; you should be able to
+	 * open one while standing against it. */
+	double get_reach() const property {
+		return 2.0;
+	}
+
+	void apply_state() {
+		if (@map == null) return;
+		map.paint(area, open ? tiletype : walltype);
+	}
+
+	bool on_interact(fh_player@ user, double angle, double pitch) {
+		if (open or @user == null) return false;
+		if (user.points < minpoints) {
+			user.say(SAY_NO_MONEY);
+			user.notify("This door costs " + int(minpoints) + " points to open.", "door/locked/1.ogg");
+			return true;
+		}
+		user.points -= minpoints;
+		open_door();
+		return true;
+	}
+
+	void open_door() {
+		if (open) return;
+		open = true;
+		apply_state();
+		play_here("door/open/");
+		if (!activates.is_empty() and @map != null) activate_group();
+	}
+
+	private void activate_group() {
+		// Bring anything tagged with our activates class online.
+		for (uint i = 0; i < map.zombie_spawns.length(); i++) {
+			if (map.zombie_spawns[i].name == activates) map.zombie_spawns[i].active = true;
+		}
+		for (uint i = 0; i < map.player_spawns.length(); i++) {
+			if (map.player_spawns[i].name == activates) map.player_spawns[i].active = true;
+		}
+		map_object@[]@ group = map.get_objects_by_class(activates);
+		for (uint i = 0; i < group.length(); i++) {
+			group[i].active = true;
+			map_perk_machine@ pm = cast<map_perk_machine>(group[i]);
+			if (@pm != null) pm.activate();
+		}
+	}
+}
+
+/* Buys a weapon, or reloads it if you already have it in hand. */
+class map_wallbuy : map_object {
+	string weapon_name;
+	double weapon_cost = 0;
+	double ammo_cost = 0;
+
+	bool on_interact(fh_player@ user, double angle, double pitch) {
+		if (@user == null) return false;
+		return user.use_wallbuy(this);
+	}
+}
+
+/* A barricade zombies climb through. Intact it is part of the wall; broken it
+ * becomes a walkable "window" tile until a player pays to repair it. */
+class map_window : map_object {
+	double hp = 500;
+	double max_hp = 500;
+	double fix_cost = 1000;
+	bool open = false;
+	/* Set while a zombie is mid swing at it, so several zombies do not all
+	 * connect on the same frame. */
+	bool being_hit = false;
+	string underlying_tile = "wall";
+	private fh_sound@ loop_handle;
+
+	void setup(double x, double y, double z, double hp) {
+		area = fh_bounds(x, x, y, y, z, z);
+		this.hp = hp;
+		max_hp = hp;
+		fix_cost = hp * 2;
+		if (@map != null) underlying_tile = map.get_tile_at(x, y, z);
+		if (underlying_tile.is_empty()) underlying_tile = "wall";
+	}
+
+	bool get_dead() const property {
+		return open;
+	}
+
+	void on_hit(double damage) {
+		if (open) return;
+		play_here("entities/window/damage");
+		hp -= damage;
+		if (hp <= 0) break_open();
+	}
+
+	void break_open() {
+		if (open) return;
+		open = true;
+		hp = 0;
+		if (@map != null) map.paint(area, "window");
+		play_here("entities/window/break");
+		if (@audio != null) {
+			vector c = area.centre;
+			@loop_handle = audio.play_3d("entities/window/loop.ogg", c.x, c.y, c.z, true, 50, CAT_WORLD);
+		}
+	}
+
+	void fix() {
+		if (!open) return;
+		open = false;
+		hp = max_hp;
+		if (@map != null) map.paint(area, underlying_tile);
+		play_here("entities/window/fix");
+		if (@loop_handle != null) {
+			loop_handle.destroy();
+			@loop_handle = null;
+		}
+	}
+
+	bool on_interact(fh_player@ user, double angle, double pitch) {
+		if (@user == null) return false;
+		if (!open) {
+			user.notify("This window is already closed.");
+			return true;
+		}
+		if (user.points < fix_cost) {
+			user.say(SAY_NO_MONEY);
+			user.notify("This window costs " + int(fix_cost) + " points to repair.");
+			return true;
+		}
+		user.points -= fix_cost;
+		fix();
+		return true;
+	}
+
+	void destroy() {
+		if (@loop_handle != null) {
+			loop_handle.destroy();
+			@loop_handle = null;
+		}
+		map_object::destroy();
+	}
+}
+
+class map_perk_machine : map_object {
+	string perk;
+	double price = 0;
+	/* Negative means unlimited, matching the server's default of Infinity. */
+	double quantity = -1;
+	bool allow_duplicate = false;
+	bool operational = false;
+
+	void activate() {
+		operational = true;
+		if (@map != null and map.power_on) start_ambient(30);
+	}
+
+	void deactivate() {
+		operational = false;
+		stop_ambient();
+	}
+
+	bool on_interact(fh_player@ user, double angle, double pitch) {
+		if (@user == null) return false;
+		if (!operational or @map == null or !map.power_on) {
+			user.notify("This machine is not operational.");
+			return true;
+		}
+		if (quantity == 0) {
+			user.notify("This machine is out of supply.");
+			return true;
+		}
+		if (!allow_duplicate and user.has_perk(perk)) {
+			user.notify("You already have " + perk_display_name(perk) + ".");
+			return true;
+		}
+		int slot = user.first_empty_perk_slot();
+		if (slot < 0) {
+			user.notify("You have no more available perk slots.");
+			return true;
+		}
+		if (user.points < price) {
+			user.say(SAY_NO_MONEY);
+			user.notify("You need at least " + int(price) + " points to use this machine.");
+			return true;
+		}
+		user.points -= price;
+		user.grant_perk(perk, slot);
+		if (quantity > 0) quantity -= 1;
+		return true;
+	}
+}
+
+class map_power_switch : map_object {
+	double cost = 0;
+
+	bool on_interact(fh_player@ user, double angle, double pitch) {
+		if (@user == null or @map == null) return false;
+		if (map.power_on) {
+			user.notify("The power is already on.");
+			return true;
+		}
+		if (user.points < cost) {
+			user.say(SAY_NO_MONEY);
+			user.notify("You need at least " + int(cost) + " points to use this.");
+			return true;
+		}
+		if (cost > 0) user.points -= cost;
+		map.power_on = true;
+		play_here("power/flip.ogg");
+		if (@audio != null) audio.play_direct("power/turn_on.ogg", 60, CAT_UI);
+		user.notify("The power is on.");
+		// Wake up every machine that was waiting for it.
+		for (uint i = 0; i < map.objects.length(); i++) {
+			map_perk_machine@ pm = cast<map_perk_machine>(map.objects[i]);
+			if (@pm != null and pm.operational) pm.start_ambient(30);
+		}
+		return true;
+	}
+}
+
+/* A marker the original drives from map scripts. Offline it simply announces
+ * itself, so mappers can still place hints. */
+class map_interactable : map_object {
+	string message;
+
+	bool on_interact(fh_player@ user, double angle, double pitch) {
+		if (@user == null or message.is_empty()) return false;
+		user.notify(message);
+		return true;
+	}
+}

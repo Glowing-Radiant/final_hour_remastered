@@ -1,0 +1,598 @@
+/* fh_entity.nvgt - things that occupy space and move through it.
+ *
+ * Ported from final-hour-client-public/libs/objects/{object,entity,player}.py
+ * and final-hour-server-public/libs/objects/{object,entity,player}.ts. The
+ * client owned the feel of movement (footstep sounds, wall bumps, falling) and
+ * the server owned the rules (health, death, revive); offline both live here.
+ */
+
+#include "fh_math.nvgt"
+#include "fh_audio.nvgt"
+#include "fh_map.nvgt"
+#include "fh_objects.nvgt"
+#include "fh_weapons.nvgt"
+#include "fh_character.nvgt"
+
+/* Tiles you swim in rather than walk on. Movement through these is three times
+ * slower, as in Gameplay.move_forward in the python client. */
+const string TILE_DEEP_WATER = "deep_water";
+const string TILE_UNDERWATER = "underwater";
+
+bool is_water_tile(const string&in tile) {
+	return tile == TILE_DEEP_WATER or tile == TILE_UNDERWATER;
+}
+
+/* The local player has to tell the camera whenever they move or turn, so that the
+ * audio listener, the map's ambience and the sonar keep up. Rather than have
+ * entities know what a camera is, the camera installs itself here; see
+ * fh_camera.nvgt. */
+funcdef void fh_viewpoint_changed_callback();
+fh_viewpoint_changed_callback@ fh_on_viewpoint_changed = null;
+
+class fh_entity {
+	world_map@ map;
+	sound_manager@ audio;
+	string name;
+	double x = 0, y = 0, z = 0;
+	double hfacing = 0; // compass degrees
+	double vfacing = 0; // pitch, positive is up
+	double bfacing = 0; // bank, how far you are leaning
+	double hp = 100;
+	double max_hp = 100;
+	bool dead = false;
+	/* Which mixer this entity's sounds go through. */
+	string category = CAT_ZOMBIES;
+	/* Non positional sounds are used for the local player, who is always at the
+	 * centre of their own head. */
+	bool sounds_are_local = false;
+
+	bool falling = false;
+	double fall_distance = 0;
+	double fall_time = 80;
+	timer fall_clock;
+	bool stunned = false;
+	double stun_time = 1000;
+	timer stunned_clock;
+	timer movement_clock;
+
+	bool in_water = false;
+
+	void configure(world_map@ map, sound_manager@ audio, const string&in name) {
+		@this.map = map;
+		@this.audio = audio;
+		this.name = name;
+	}
+
+	string get_tile() const property {
+		if (@map == null) return "";
+		return map.get_tile_at(x, y, z);
+	}
+
+	/* Plays one of this entity's sounds. Offsets let a sound come from just
+	 * beside the entity, which is how footsteps sound like they come from the
+	 * ground and wall bumps from the wall you walked into. */
+	fh_sound@ play_sound(const string&in path, bool looping = false, double volume = 100, double dx = 0, double dy = 0, double dz = 0) {
+		if (@audio == null) return null;
+		if (sounds_are_local) return audio.play_direct(path, volume, category, looping);
+		return audio.play_3d(path, x + dx, y + dy, z + dz, looping, volume, category);
+	}
+
+	/* Places the entity, plays a footstep and reacts to the tile underneath.
+	 * mode is "walk" or "run"; tiles without a run variant fall back to walk,
+	 * exactly as the python client does. */
+	void move(double nx, double ny, double nz, bool play_step = true, const string&in mode = "walk") {
+		x = nx;
+		y = ny;
+		z = nz;
+		on_moved();
+		string tile = this.tile;
+		if (!falling and (tile == TILE_AIR or tile.is_empty())) fall_start();
+		else if (falling and tile != TILE_AIR and !tile.is_empty() and tile != TILE_DEEP_WATER) fall_stop();
+		if (!play_step or falling) return;
+		string use_mode = mode;
+		if (use_mode == "run" and @audio != null and !audio.exists("steps/" + tile + "/run")) use_mode = "walk";
+		play_sound("steps/" + tile + "/" + use_mode, false, 100, 0, 0, -1);
+	}
+
+	void face(double hdeg, double vdeg, double bdeg = 0) {
+		hfacing = wrap_angle(hdeg);
+		vfacing = wrap_tilt(vdeg);
+		bfacing = wrap_tilt(bdeg);
+		on_turned();
+	}
+
+	/* Hook for the local player, which has to keep the audio listener and the
+	 * map's ambience in step with where it is. */
+	void on_moved() {}
+	void on_turned() {}
+
+	/* One step in a direction relative to the entity's facing. Returns true if
+	 * the step happened.
+	 *
+	 * Note that walking resets pitch to zero, as in the original: you cannot
+	 * walk while still aiming up a staircase. */
+	bool walk(bool back = false, bool left = false, bool right = false, bool up = false, bool down = false, const string&in mode = "walk") {
+		if (@map == null) return false;
+		if (stunned) {
+			if (stunned_clock.elapsed < int64(stun_time)) return false;
+			stunned = false;
+			stunned_clock.restart();
+		}
+		if (!falling or is_water_tile(this.tile)) fall_clock.restart();
+		vector target;
+		if (down) target = vector(float(x), float(y), float(z - 1));
+		else if (up) target = vector(float(x), float(y), float(z + 1));
+		else {
+			double heading = hfacing;
+			if (back) heading = hfacing + 180;
+			else if (left) heading = hfacing - 90;
+			else if (right) heading = hfacing + 90;
+			target = fh_move(x, y, z, wrap_angle(heading));
+		}
+		face(hfacing, 0, bfacing);
+		if (!map.in_bounds(target.x, target.y, target.z)) return false;
+		string target_tile = map.get_tile_at(target.x, target.y, target.z);
+		if (target_tile.find("wall") < 0) {
+			// You cannot climb into thin air; you have to fall into it.
+			if ((up or down) and (target_tile == TILE_AIR or target_tile.is_empty())) return false;
+			move(target.x, target.y, target.z, true, mode);
+			return true;
+		}
+		play_sound("walls/" + target_tile + ".ogg", false, 100, target.x - x, target.y - y, 1);
+		return false;
+	}
+
+	void fall_start() {
+		fall_clock.restart();
+		play_sound("foley/fall/start.ogg");
+		falling = true;
+	}
+
+	void fall_stop() {
+		falling = false;
+		play_sound("foley/fall/end.ogg");
+		on_landed();
+		fall_distance = 0;
+	}
+
+	/* Overridden by the player, which takes damage proportional to the drop. */
+	void on_landed() {}
+
+	void loop() {
+		bool water = is_water_tile(this.tile);
+		int64 threshold = int64(water ? fall_time * 25 : fall_time);
+		if (falling and fall_clock.elapsed >= threshold) {
+			fall_clock.restart();
+			if (!map.in_bounds(x, y, z - 1)) {
+				fall_stop();
+				return;
+			}
+			string below = map.get_tile_at(x, y, z - 1);
+			if (below.starts_with("wall") or (!below.is_empty() and below != TILE_AIR and !water)) {
+				move(x, y, z, false);
+				fall_stop();
+				return;
+			}
+			move(x, y, z - 1, false);
+			fall_distance += 1;
+			if (!water) face(random(-45, 45), random(-45, 45), random(-45, 45));
+		}
+	}
+
+	void take_damage(double amount, fh_entity@ source = null) {
+		if (dead) return;
+		hp -= amount;
+		if (hp <= 0) {
+			hp = 0;
+			death(source);
+		}
+	}
+
+	void death(fh_entity@ source) {
+		dead = true;
+	}
+
+	double distance_to(double ox, double oy, double oz) const {
+		return get_3d_distance(x, y, z, ox, oy, oz);
+	}
+
+	void destroy() {}
+}
+
+/* The local player. Everything the interact key, the weapon keys and the status
+ * keys act on lives here. */
+class fh_player : fh_entity {
+	double points = 0;
+	double kills = 0;
+	double total_shots = 0;
+	double total_hits = 0;
+	/* Frag grenades carried. The original starts a match with two. */
+	double grenades = 2;
+
+	/* Held weapons; three slots, as in the original. */
+	fh_weapon@[] weapons;
+	int active_slot = -1;
+	weapon_library@ library;
+
+	/* Who you are playing as. Assigned when a match starts. */
+	fh_character@ character;
+	/* Latches the out-of-ammunition line so it is said once per empty magazine
+	 * rather than every frame; player.ts calls this reload_voice. */
+	private bool reload_voice = true;
+
+	string[] perks = { "", "", "", "" };
+	bool juggernog = false;
+	bool quick_revive = false;
+	bool double_tap = false;
+	bool speed_cola = false;
+
+	/* Movement pacing, in milliseconds per step. */
+	double walktime = 270;
+	double runtime = 184;
+	double movetime = 270;
+	double turntime = 5;
+	timer turning_clock;
+
+	/* Set while a match is running; outside a match the player cannot be hurt
+	 * and their weapons are locked away. */
+	bool in_match = false;
+	bool weapons_locked = true;
+
+	/* Death and revival, from player.ts. */
+	timer revive_timer;
+	double revive_time = 60000;
+	bool revivable_announced = true;
+	bool low_health = false;
+	private fh_sound@ heartbeat;
+	private timer health_timer;
+	private double health_interval = 3000;
+
+	/* Drowning, from Gameplay.update in the python client. */
+	timer drown_clock;
+	bool drownable = false;
+
+	/* Set by the game so the player can talk to it: award points, resolve
+	 * shots, look up other entities. */
+	fh_game@ game;
+
+	fh_player() {
+		category = CAT_SELF;
+		sounds_are_local = true;
+		max_hp = 100;
+		hp = 100;
+	}
+
+	void on_moved() {
+		if (@fh_on_viewpoint_changed != null) fh_on_viewpoint_changed();
+	}
+
+	void on_turned() {
+		if (@fh_on_viewpoint_changed != null) fh_on_viewpoint_changed();
+	}
+
+	fh_weapon@ get_active_weapon() property {
+		if (active_slot < 0 or active_slot >= int(weapons.length())) return null;
+		return weapons[active_slot];
+	}
+
+	/* --- speech and messages ------------------------------------------- */
+
+	/* Says something to the player and optionally plays an earcon with it. The
+	 * game overrides where this goes so that messages also land in the buffers.
+	 */
+	void notify(const string&in message, const string&in earcon = "") {
+		if (!earcon.is_empty() and @audio != null) audio.play_direct(earcon, 100, CAT_UI);
+		if (@game != null) game.message(message);
+		else speak(message);
+	}
+
+	/* Has the character say something, if they have one. */
+	bool say(const string&in category, int64 cooldown = VOCAL_COOLDOWN) {
+		if (@character == null) return false;
+		return character.say(category, cooldown);
+	}
+
+	void say_after(int64 delay_ms, const string&in category, int64 cooldown = VOCAL_COOLDOWN) {
+		if (@character == null) return;
+		character.say_after(delay_ms, category, cooldown);
+	}
+
+	/* --- loadout -------------------------------------------------------- */
+
+	void reset_to_defaults() {
+		clear_perks();
+		weapons.resize(0);
+		active_slot = -1;
+		// Unlock before drawing, or switch_weapon refuses to hand anything over.
+		weapons_locked = false;
+		give_weapon("knife");
+		give_weapon("357_magnum_revolver");
+		give_weapon("mp7");
+		switch_weapon(1);
+		max_hp = 100;
+		hp = 100;
+		dead = false;
+		points = 0;
+		kills = 0;
+		total_shots = 0;
+		total_hits = 0;
+		grenades = 2;
+		revive_time = 60000;
+		revivable_announced = true;
+		stop_low_health();
+		drownable = false;
+		weapons_locked = false;
+	}
+
+	fh_weapon@ give_weapon(const string&in weapon_name, bool upgraded = false) {
+		if (@library == null) return null;
+		weapon_stats@ stats = library.get(weapon_name);
+		if (@stats == null) return null;
+		fh_weapon w;
+		w.configure(stats, audio, upgraded);
+		weapons.insert_last(w);
+		return w;
+	}
+
+	int find_weapon(const string&in weapon_name) const {
+		for (uint i = 0; i < weapons.length(); i++) {
+			if (weapons[i].name.lower() == weapon_name.lower()) return int(i);
+		}
+		return -1;
+	}
+
+	bool switch_weapon(int slot) {
+		if (weapons_locked or slot < 0 or slot >= int(weapons.length())) return false;
+		if (slot == active_slot) return false;
+		active_slot = slot;
+		fh_weapon@ w = active_weapon;
+		if (@w != null) {
+			if (@audio != null) audio.play_direct("weapons/" + w.name + "/draw", 100, CAT_SELF);
+			speak(@library != null ? library.display_name(w.name) : w.name);
+		}
+		return true;
+	}
+
+	/* Replaces the weapon in hand with the one on the wall, or buys ammo for it
+	 * if it is already there. Ported from chapter 3 of the gameplay docs and
+	 * from the server's wallbuy handling. */
+	bool use_wallbuy(map_wallbuy@ buy) {
+		if (@buy == null or @library == null) return false;
+		weapon_stats@ stats = library.get(buy.weapon_name);
+		if (@stats == null) {
+			notify("There is nothing for sale here.");
+			return true;
+		}
+		string display = library.display_name(stats.name);
+		fh_weapon@ held = active_weapon;
+		if (@held != null and held.name.lower() == stats.name.lower()) {
+			if (held.reserved_ammo >= held.max_reserved_ammo) {
+				notify("Your " + display + " is already full.");
+				return true;
+			}
+			if (points < buy.ammo_cost) {
+				say(SAY_NO_MONEY);
+				notify("Ammo for the " + display + " costs " + int(buy.ammo_cost) + " points.");
+				return true;
+			}
+			points -= buy.ammo_cost;
+			held.refill();
+			say(SAY_GET_WEAPON);
+			if (@audio != null) audio.play_direct("wallbuy/grab.ogg", 100, CAT_SELF);
+			notify("You bought ammo for your " + display + ".");
+			return true;
+		}
+		int existing = find_weapon(stats.name);
+		if (existing >= 0) {
+			// You own it but it is not in your hands; bring it out instead of
+			// paying for a duplicate.
+			switch_weapon(existing);
+			return true;
+		}
+		if (points < buy.weapon_cost) {
+			say(SAY_NO_MONEY);
+			notify("The " + display + " costs " + int(buy.weapon_cost) + " points.");
+			return true;
+		}
+		points -= buy.weapon_cost;
+		fh_weapon replacement;
+		replacement.configure(stats, audio, false);
+		if (active_slot >= 0 and active_slot < int(weapons.length())) @weapons[active_slot] = replacement;
+		else {
+			weapons.insert_last(replacement);
+			active_slot = int(weapons.length()) - 1;
+		}
+		say(SAY_GET_WEAPON);
+		if (@audio != null) audio.play_direct("wallbuy/grab.ogg", 100, CAT_SELF);
+		notify("You bought the " + display + ".");
+		return true;
+	}
+
+	/* --- perks ---------------------------------------------------------- */
+
+	bool has_perk(const string&in perk) const {
+		for (uint i = 0; i < perks.length(); i++) {
+			if (perks[i] == perk) return true;
+		}
+		return false;
+	}
+
+	int first_empty_perk_slot() const {
+		for (uint i = 0; i < perks.length(); i++) {
+			if (perks[i].is_empty()) return int(i);
+		}
+		return -1;
+	}
+
+	void grant_perk(const string&in perk, int slot) {
+		if (slot < 0 or slot >= int(perks.length())) return;
+		say(SAY_GET_WEAPON);
+		perks[slot] = perk;
+		apply_perk(perk, true);
+		notify("You purchased " + perk_display_name(perk) + ". It is in slot " + (slot + 1) + ".");
+	}
+
+	void clear_perks() {
+		for (uint i = 0; i < perks.length(); i++) {
+			if (perks[i].is_empty()) continue;
+			apply_perk(perks[i], false);
+			perks[i] = "";
+		}
+	}
+
+	private void apply_perk(const string&in perk, bool on) {
+		if (perk == PERK_JUGGERNOG) {
+			juggernog = on;
+			if (on) {
+				max_hp += 150;
+				hp += 150;
+			} else {
+				max_hp -= 150;
+				if (hp > max_hp) hp = max_hp;
+			}
+		} else if (perk == PERK_QUICK_REVIVE) {
+			quick_revive = on;
+		} else if (perk == PERK_DOUBLE_TAP) {
+			double_tap = on;
+		} else if (perk == PERK_SPEED_COLA) {
+			speed_cola = on;
+		}
+	}
+
+	/* --- health --------------------------------------------------------- */
+
+	void set_hp(double amount, fh_entity@ source = null) {
+		if (weapons_locked and !in_match) return;
+		if (amount > max_hp) amount = max_hp;
+		if (amount > 0) {
+			hp = amount;
+			return;
+		}
+		hp = 0;
+		kill(source);
+	}
+
+	void take_damage(double amount, fh_entity@ source = null) {
+		if (dead or !in_match) return;
+		set_hp(hp - amount, source);
+	}
+
+	void kill(fh_entity@ source) {
+		if (!in_match) {
+			hp = max_hp;
+			return;
+		}
+		if (dead) return;
+		dead = true;
+		stop_low_health();
+		clear_perks();
+		revivable_announced = false;
+		revive_timer.restart();
+		say(SAY_DEATH, VOCAL_ALWAYS);
+		if (@audio != null) audio.play_direct("death/start.ogg", 100, CAT_UI);
+		if (@game != null) game.on_player_died(this);
+	}
+
+	void revive(bool silent = false) {
+		if (!dead) return;
+		if (!silent and revive_timer.elapsed < int64(revive_time)) return;
+		quick_revive = false;
+		dead = false;
+		hp = max_hp;
+		revive_time = 60000;
+		say(SAY_REVIVE, VOCAL_ALWAYS);
+		if (@audio != null) audio.play_direct("death/end.ogg", 100, CAT_UI);
+		if (!silent) notify("You have been revived.");
+	}
+
+	private void start_low_health() {
+		if (@heartbeat != null or @audio == null) return;
+		@heartbeat = audio.play_direct("death/heartbeat.ogg", 100, CAT_UI, true);
+	}
+
+	private void stop_low_health() {
+		low_health = false;
+		if (@heartbeat == null) return;
+		heartbeat.destroy();
+		@heartbeat = null;
+	}
+
+	void on_landed() {
+		if (!in_match) {
+			fall_distance = 0;
+			return;
+		}
+		double damage = fall_distance / 2 + random(-3, 3);
+		fall_distance = 0;
+		stunned = true;
+		stunned_clock.restart();
+		if (@audio != null) audio.play_direct("death/start.ogg", 60, CAT_SELF);
+		if (damage > 0) take_damage(damage);
+	}
+
+	void loop() {
+		fh_entity::loop();
+		if (@character != null) character.loop();
+		for (uint i = 0; i < weapons.length(); i++) weapons[i].loop();
+		if (!in_match) return;
+		// Your character notices an empty magazine before you do, which is often
+		// how you find out. Latched so it is said once, not every frame.
+		fh_weapon@ held = active_weapon;
+		if (@held != null and !held.melee and held.ammo <= 0) {
+			if (reload_voice) {
+				reload_voice = false;
+				say(SAY_AMMO_OUT);
+			}
+		} else if (@held != null and held.ammo > 0) {
+			reload_voice = true;
+		}
+		// Slow health regeneration, as in player.ts.
+		if (health_timer.elapsed >= int64(health_interval)) {
+			health_timer.restart();
+			health_interval = random(2000, 4000);
+			if (!dead and hp < max_hp) hp += 1;
+		}
+		if (quick_revive and revive_time == 60000) revive_time = 30000;
+		if (dead and !revivable_announced and revive_timer.elapsed >= int64(revive_time)) {
+			revivable_announced = true;
+			if (@audio != null) audio.play_direct("death/timer_up.ogg", 100, CAT_UI);
+			// Solo players with quick revive get themselves back up.
+			if (quick_revive and @game != null and game.solo) revive();
+			else notify("You can now be revived.");
+		}
+		if (!dead and hp <= 20 and !low_health) {
+			low_health = true;
+			start_low_health();
+		} else if (hp > 20 and low_health) {
+			stop_low_health();
+		}
+		drown_check();
+	}
+
+	/* Underwater tiles drown you if you stay under too long. Ported from
+	 * Gameplay.update in the python client. */
+	private void drown_check() {
+		bool under = this.tile == TILE_UNDERWATER;
+		if (under and !in_water) {
+			in_water = true;
+			drownable = false;
+			drown_clock.restart();
+			if (@audio != null) audio.play_direct("foley/swim/start/", 100, CAT_SELF);
+		} else if (!under and in_water) {
+			in_water = false;
+			drownable = false;
+			if (@audio != null) audio.play_direct("foley/swim/end/", 100, CAT_SELF);
+		}
+		if (!drownable and drown_clock.elapsed >= 30000 and !dead) drownable = true;
+		if (in_water and drownable and !dead and drown_clock.elapsed >= 3000) {
+			drown_clock.restart();
+			if (@audio != null) audio.play_direct("foley/swim/drown/", 100, CAT_SELF);
+			take_damage(5);
+		}
+	}
+
+	double get_accuracy() const property {
+		if (total_shots <= 0) return 0;
+		return round(total_hits / total_shots * 100, 0);
+	}
+}

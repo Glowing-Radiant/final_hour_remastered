@@ -1,0 +1,808 @@
+/* fh_game.nvgt - the match.
+ *
+ * Ported from final-hour-server-public/libs/zomby_game.ts, game_mode.ts and
+ * libs/powerups/. This is the authoritative simulation: it owns the map, the
+ * player, the zombies and the round state, and it is the only thing that decides
+ * whether a bullet hit something.
+ *
+ * Keeping the simulation behind this one class is deliberate. Online play in the
+ * original is the same game with a server making these decisions instead, so
+ * when the network layer arrives it can stand in for this class rather than
+ * being threaded through the whole codebase.
+ */
+
+#include "fh_math.nvgt"
+#include "fh_map.nvgt"
+#include "fh_audio.nvgt"
+#include "fh_entity.nvgt"
+#include "fh_astar.nvgt"
+#include "fh_zombie.nvgt"
+#include "fh_weapons.nvgt"
+#include "fh_buffer.nvgt"
+#include "fh_objects.nvgt"
+#include "fh_grenade.nvgt"
+#include "fh_character.nvgt"
+#include "fh_missions.nvgt"
+#include "speech.nvgt"
+
+const int POWERUP_MAX_AMMO = 0;
+const int POWERUP_DOUBLE_POINTS = 1;
+const int POWERUP_INSTAKILL = 2;
+const int POWERUP_NUKE = 3;
+const int POWERUP_CARPENTER = 4;
+
+/* A powerup that lasts, so the match has to remember to switch it off again. */
+class active_powerup {
+	int kind;
+	timer clock;
+	double duration = 30000;
+	string end_sound;
+}
+
+/* One zombie's outstanding request for a route. */
+class path_request {
+	fh_zombie@ asker;
+	int gx = 0, gy = 0, gz = 0;
+}
+
+/* How many A* node expansions the match will pay for in one frame. Pathfinding
+ * is the single most expensive thing in the game, so it gets a fixed allowance
+ * and searches are spread across frames rather than blocking one. */
+const int PATH_NODES_PER_FRAME = 250;
+/* Requests beyond this are dropped rather than queued forever; the zombie will
+ * ask again on its next check. */
+const uint PATH_QUEUE_LIMIT = 32;
+
+class fh_game {
+	world_map@ map;
+	sound_manager@ audio;
+	weapon_library@ library;
+	fh_player@ player;
+	buffer_set@ buffers;
+
+	fh_zombie@[] zombies;
+	bool started = false;
+	bool over = false;
+	/* Solo offline play; kept as a property because several rules in the
+	 * original depend on the player count. */
+	bool solo = true;
+
+	int round = 0;
+	double current_zombies = 0;
+	double total_zombies = 0;
+	double max_zombies = 24;
+	double killed_zombies = 0;
+	bool dog_round = false;
+
+	bool double_points = false;
+	bool instakill = false;
+	private active_powerup@[] long_powerups;
+	private int gotten_powerups = 0;
+
+	/* Grenades in flight, or armed and still in hand. */
+	fh_grenade@[] grenades;
+
+	/* Pathfinding, shared by every zombie and metered per frame. */
+	private fh_astar searcher;
+	private path_request@[] path_queue;
+	private path_request@ active_request;
+
+	private timer spawn_timer;
+	private double spawn_interval = 700;
+	/* Names entities uniquely; the original takes them from a server wide id
+	 * counter. */
+	private int next_entity_id = 0;
+	/* Between rounds the match pauses to announce the score, revive everyone and
+	 * play the round start sting. */
+	private bool between_rounds = false;
+	private timer round_timer;
+	private double round_gap = 10000;
+	private int round_phase = 0;
+	private bool next_is_dog_round = false;
+
+	/* Which character the player takes, or an empty string to be dealt one at
+	 * random as the original does. */
+	string preferred_character;
+
+	/* Set by run_match() in final_hour.nvgt for a mission map; null for an
+	 * ordinary survival match, in which case none of the mission handling
+	 * below does anything. A mission does not replace the round/spawn
+	 * simulation, it just gets a vote on whether the match is over and a say
+	 * on the interact key; see loop() and interact(). */
+	fh_mission@ mission;
+	/* True once a mission's win() has fired, as opposed to a survival match's
+	 * end() (death, or leaving early). Read by final_hour.nvgt to choose the
+	 * right sound/summary once the match loop exits. */
+	bool mission_won = false;
+
+	void configure(world_map@ map, sound_manager@ audio, weapon_library@ library, fh_player@ player, buffer_set@ buffers) {
+		@this.map = map;
+		@this.audio = audio;
+		@this.library = library;
+		@this.player = player;
+		@this.buffers = buffers;
+		@player.game = this;
+		@player.library = library;
+		searcher.configure(map);
+	}
+
+	/* --- pathfinding ---------------------------------------------------- */
+
+	/* Queues a route request for a zombie. Returns true if the request was
+	 * accepted, in which case on_path_result will be called exactly once.
+	 *
+	 * If the goal cell itself is solid the goal is nudged to an adjacent open
+	 * cell; that is what lets a zombie path up to a window it cannot yet walk
+	 * through.
+	 *
+	 * The original nudges in a fixed order, trying east then west then north then
+	 * south, which for a window in a west facing wall lands the goal inside the
+	 * building the zombie is trying to break into, so the search fails and the
+	 * zombie ignores the window entirely. Here the nudge picks whichever open
+	 * neighbour is closest to the zombie, which is the side it can actually reach.
+	 */
+	bool request_path(fh_zombie@ asker, double tx, double ty, double tz) {
+		if (@asker == null or @map == null) return false;
+		if (path_queue.length() >= PATH_QUEUE_LIMIT) return false;
+		int gx = fh_trunc(tx), gy = fh_trunc(ty), gz = fh_trunc(tz);
+		if (map.is_unwalkable_cell(gx, gy, gz)) {
+			int[] nx = { 1, -1, 0, 0, 0, 0 };
+			int[] ny = { 0, 0, 1, -1, 0, 0 };
+			int[] nz = { 0, 0, 0, 0, 1, -1 };
+			int best_x = 0, best_y = 0, best_z = 0;
+			double best_distance = 0;
+			bool found = false;
+			for (uint i = 0; i < nx.length(); i++) {
+				int cx = gx + nx[i], cy = gy + ny[i], cz = gz + nz[i];
+				if (map.is_unwalkable_cell(cx, cy, cz)) continue;
+				double d = get_3d_distance(asker.x, asker.y, asker.z, cx, cy, cz);
+				if (found and d >= best_distance) continue;
+				found = true;
+				best_distance = d;
+				best_x = cx;
+				best_y = cy;
+				best_z = cz;
+			}
+			if (!found) return false;
+			gx = best_x;
+			gy = best_y;
+			gz = best_z;
+		}
+		path_request r;
+		@r.asker = asker;
+		r.gx = gx;
+		r.gy = gy;
+		r.gz = gz;
+		path_queue.insert_last(r);
+		return true;
+	}
+
+	/* Spends this frame's pathfinding allowance.
+	 *
+	 * Answering a request can make the asker submit another one straight away - a
+	 * zombie that cannot reach the player falls back to a barricade - and a request
+	 * can be rejected before it expands a single node, so the node budget alone is
+	 * not enough to bound this loop. It also stops after a fixed number of
+	 * requests. */
+	private void advance_pathfinding() {
+		int budget = PATH_NODES_PER_FRAME;
+		int requests_handled = 0;
+		while (budget > 0 and requests_handled < 24) {
+			if (@active_request == null) {
+				requests_handled++;
+				if (path_queue.length() == 0) return;
+				@active_request = path_queue[0];
+				path_queue.remove_at(0);
+				fh_zombie@ asker = active_request.asker;
+				if (@asker == null or asker.dead or asker.removed) {
+					@active_request = null;
+					continue;
+				}
+				if (!searcher.begin(fh_trunc(asker.x), fh_trunc(asker.y), fh_trunc(asker.z), active_request.gx, active_request.gy, active_request.gz)) {
+					finish_request(false);
+					continue;
+				}
+			}
+			int before = searcher.nodes_expanded;
+			int state = searcher.step(budget);
+			budget -= searcher.nodes_expanded - before;
+			if (state == ASTAR_WORKING) return;
+			finish_request(state == ASTAR_FOUND);
+		}
+	}
+
+	private void finish_request(bool found) {
+		path_request@ r = active_request;
+		@active_request = null;
+		if (@r == null or @r.asker == null) return;
+		if (r.asker.dead or r.asker.removed) return;
+		r.asker.on_path_result(found, searcher.path);
+	}
+
+	private void clear_path_requests() {
+		path_queue.resize(0);
+		@active_request = null;
+		searcher.cancel();
+	}
+
+	/* --- messages ------------------------------------------------------- */
+
+	/* Speaks something and files it in a buffer. Everything the player is told
+	 * during a match goes through here so that it can be reviewed later. */
+	void message(const string&in text, const string&in buffer_name = "match", bool interrupt = true, const string&in earcon = "") {
+		if (@buffers != null) {
+			message_buffer@ b = buffers.get(buffer_name);
+			b.add(text);
+			if (b.muted) return;
+		}
+		if (!earcon.is_empty() and @audio != null) audio.play_direct(earcon, 100, CAT_UI);
+		speak(text, interrupt);
+	}
+
+	/* --- starting and stopping ------------------------------------------ */
+
+	void start() {
+		started = true;
+		over = false;
+		round = 0;
+		killed_zombies = 0;
+		gotten_powerups = 0;
+		dog_round = false;
+		double_points = false;
+		instakill = false;
+		long_powerups.resize(0);
+		zombies.resize(0);
+		for (uint i = 0; i < grenades.length(); i++) grenades[i].destroy();
+		grenades.resize(0);
+		@armed_grenade = null;
+		clear_path_requests();
+		player.in_match = true;
+		// Deal a character. The original shuffles the four names and gives one to
+		// each player as they join; solo, that is a straight random pick unless the
+		// player has asked for someone in particular.
+		fh_character chosen;
+		chosen.configure(audio, preferred_character.is_empty() ? random_character_id() : preferred_character);
+		@player.character = chosen;
+		player.reset_to_defaults();
+		vector spawn = map.get_player_spawn();
+		player.move(fh_trunc(spawn.x), fh_trunc(spawn.y), fh_trunc(spawn.z), false);
+		player.face(0, 0, 0);
+		message("You are playing as " + player.character.display_name + ".", "match", true);
+		setup_round(1);
+		announce_round_start(1, false);
+	}
+
+	void end() {
+		if (over) return;
+		over = true;
+		started = false;
+		player.in_match = false;
+		message("Game over. You reached round " + round + " with " + int(player.kills) + " kills and " + int(player.points) + " points.", "match", true, "rounds/gameover.ogg");
+		clear_path_requests();
+		// Note that the character is deliberately not silenced here. Dying is what
+		// ends a solo match, so cutting them off at this point means you never hear
+		// your own death line - the one line you are most likely to want. Leaving the
+		// match stops it, by way of the sound manager being cleared.
+		for (uint i = 0; i < zombies.length(); i++) zombies[i].destroy();
+		zombies.resize(0);
+		for (uint i = 0; i < grenades.length(); i++) grenades[i].destroy();
+		grenades.resize(0);
+		@armed_grenade = null;
+		player.weapons_locked = true;
+	}
+
+	/* A mission's success path, alongside end()'s death/leaving path. Mirrors
+	 * end() but announces the mission's own summary with a fanfare rather than
+	 * the game-over sting. */
+	void win() {
+		if (over) return;
+		over = true;
+		started = false;
+		mission_won = true;
+		player.in_match = false;
+		string summary = @mission != null ? mission.summary() : "";
+		message("Mission complete. " + summary + " Round " + round + ", " + int(player.kills) + " kills, " + int(player.points) + " points.", "match", true, "achievements/1.ogg");
+		clear_path_requests();
+		for (uint i = 0; i < zombies.length(); i++) zombies[i].destroy();
+		zombies.resize(0);
+		for (uint i = 0; i < grenades.length(); i++) grenades[i].destroy();
+		grenades.resize(0);
+		@armed_grenade = null;
+		player.weapons_locked = true;
+	}
+
+	/* Registers a zombie a mission spawned outside the normal round curve
+	 * (a research mission's specimen) so it gets simulated, attacked and shot
+	 * exactly like any other, without going through spawn_zombie()'s round
+	 * bookkeeping. */
+	void add_zombie(fh_zombie@ z) {
+		if (@z == null) return;
+		@z.game = this;
+		zombies.insert_last(z);
+	}
+
+	/* --- round bookkeeping ---------------------------------------------- */
+
+	void setup_round(int r, bool is_dog_round = false) {
+		round = r;
+		killed_zombies = 0;
+		current_zombies = 0;
+		if (is_dog_round) {
+			dog_round = true;
+			total_zombies = solo ? 1 : 4;
+			max_zombies = 1;
+		} else {
+			dog_round = false;
+			total_zombies = calculate_zombies_amount(r);
+			max_zombies = 24;
+			// A map may ask for a quieter game than the default, which is what
+			// makes a sandbox map usable for watching one zombie at a time.
+			if (@map != null and map.max_simultaneous_zombies > 0) max_zombies = map.max_simultaneous_zombies;
+		}
+		if (@map != null and map.spawn_interval > 0) spawn_interval = map.spawn_interval;
+	}
+
+	/* The spawn count curves from zomby_game.ts, for a single player. */
+	double calculate_zombies_amount(int r) const {
+		double rd = r;
+		return 0.000058 * rd * rd * rd + 0.074032 * rd * rd + 0.718119 * rd + 14.738699;
+	}
+
+	double calculate_hp(int r) const {
+		if (r < 10) return 100.0 * r + 50;
+		double hp = 950;
+		for (int i = 0; i != r - 9; i++) hp = hp * 1.1;
+		return hp;
+	}
+
+	double calculate_damage(int r) const {
+		if (r < 10) return 30;
+		if (r < 30) return 50;
+		if (r < 50) return 75;
+		return 90;
+	}
+
+	private void announce_round_start(int r, bool is_dog_round) {
+		string sting = is_dog_round ? "rounds/dog/start.ogg" : "rounds/" + map.round_sounds + "/start.ogg";
+		message("Round " + r + (is_dog_round ? ". Hell hounds." : ""), "match", true, sting);
+	}
+
+	/* --- spawning ------------------------------------------------------- */
+
+	private void spawn_zombie() {
+		map_spawn@ spawn = map.get_zombie_spawn(player.z);
+		if (@spawn == null) return;
+		vector at = spawn.area.random_point();
+		double hp = calculate_hp(round);
+		next_entity_id++;
+		if (dog_round) {
+			fh_hellhound h;
+			h.configure(map, audio, "hellhound" + next_entity_id);
+			@h.game = this;
+			h.setup(fh_trunc(at.x), fh_trunc(at.y), fh_trunc(at.z), 1000.0 * round, 85);
+			zombies.insert_last(h);
+		} else {
+			fh_zombie z;
+			z.configure(map, audio, "zomby" + next_entity_id);
+			@z.game = this;
+			z.setup(fh_trunc(at.x), fh_trunc(at.y), fh_trunc(at.z), hp, calculate_damage(round));
+			zombies.insert_last(z);
+		}
+		current_zombies += 1;
+		total_zombies -= 1;
+	}
+
+	/* --- events from the world ------------------------------------------ */
+
+	void on_zombie_killed(fh_zombie@ z, fh_entity@ killer) {
+		killed_zombies += 1;
+		current_zombies -= 1;
+		if (@killer == @player or @killer == null) {
+			player.kills += 1;
+			player.points += z.points_reward * (double_points ? 2 : 1);
+			if (@audio != null) audio.play_direct("ui/kill.ogg", 80, CAT_UI);
+			// Roughly a third of kills get a remark, a beat later so it does not
+			// land on top of the zombie's death cry. From zomby.ts.
+			if (random(0, 100) <= 35) player.say_after(450, SAY_KILL, VOCAL_KILL_COOLDOWN);
+		}
+		randomize_powerup(z.powerup_chance);
+	}
+
+	void on_player_died(fh_player@ p) {
+		message("You just died.", "match", true, "death/other.ogg");
+		// Solo, dying ends the match unless quick revive can bring you back.
+		if (solo and !p.quick_revive) end();
+	}
+
+	/* --- powerups ------------------------------------------------------- */
+
+	/* Rolls for a powerup drop. percentage is the chance in a hundred, as in
+	 * randomize_powerup in zomby_game.ts. */
+	void randomize_powerup(double percentage) {
+		if (gotten_powerups > 4) return;
+		if (random(0, 100) > int(percentage)) return;
+		int[] pool = { POWERUP_MAX_AMMO, POWERUP_DOUBLE_POINTS, POWERUP_INSTAKILL, POWERUP_NUKE, POWERUP_CARPENTER };
+		// Shuffle, then take the first that is not already running.
+		for (int i = int(pool.length()) - 1; i > 0; i--) {
+			int j = random(0, i);
+			int tmp = pool[uint(i)];
+			pool[uint(i)] = pool[uint(j)];
+			pool[uint(j)] = tmp;
+		}
+		for (uint i = 0; i < pool.length(); i++) {
+			if (is_powerup_active(pool[i])) continue;
+			activate_powerup(pool[i]);
+			gotten_powerups++;
+			return;
+		}
+	}
+
+	bool is_powerup_active(int kind) const {
+		for (uint i = 0; i < long_powerups.length(); i++) {
+			if (long_powerups[i].kind == kind) return true;
+		}
+		return false;
+	}
+
+	void activate_powerup(int kind) {
+		if (kind == POWERUP_MAX_AMMO) {
+			announce_powerup("powerups/maxammo/get.ogg", "Max ammo.");
+			for (uint i = 0; i < player.weapons.length(); i++) player.weapons[i].refill();
+			return;
+		}
+		if (kind == POWERUP_NUKE) {
+			announce_powerup("powerups/nuke/get.ogg", "Nuke.");
+			for (uint i = 0; i < zombies.length(); i++) {
+				if (zombies[i].dead) continue;
+				// A nuke clears the field without crediting kills, matching
+				// destroy(false) on the server.
+				zombies[i].dead = true;
+				zombies[i].removed = true;
+				current_zombies -= 1;
+				killed_zombies += 1;
+			}
+			return;
+		}
+		if (kind == POWERUP_CARPENTER) {
+			announce_powerup("powerups/carpenter/get.ogg", "Carpenter.");
+			for (uint i = 0; i < map.objects.length(); i++) {
+				map_window@ w = cast<map_window>(map.objects[i]);
+				if (@w != null and w.open) w.fix();
+			}
+			return;
+		}
+		active_powerup p;
+		p.kind = kind;
+		p.duration = 30000;
+		p.clock.restart();
+		if (kind == POWERUP_DOUBLE_POINTS) {
+			double_points = true;
+			p.end_sound = "powerups/doublepoints/end.ogg";
+			announce_powerup("powerups/doublepoints/get.ogg", "Double points.");
+		} else if (kind == POWERUP_INSTAKILL) {
+			instakill = true;
+			p.end_sound = "powerups/instakill/end.ogg";
+			announce_powerup("powerups/instakill/get.ogg", "Instakill.");
+		}
+		long_powerups.insert_last(p);
+	}
+
+	private void announce_powerup(const string&in sound, const string&in text) {
+		if (@audio != null) audio.play_direct(sound, 60, CAT_UI);
+		if (@buffers != null) buffers.get("match").add(text);
+	}
+
+	private void expire_powerups() {
+		for (int i = int(long_powerups.length()) - 1; i >= 0; i--) {
+			active_powerup@ p = long_powerups[uint(i)];
+			if (p.clock.elapsed < int64(p.duration)) continue;
+			if (p.kind == POWERUP_DOUBLE_POINTS) double_points = false;
+			if (p.kind == POWERUP_INSTAKILL) instakill = false;
+			if (!p.end_sound.is_empty() and @audio != null) audio.play_direct(p.end_sound, 60, CAT_UI);
+			long_powerups.remove_at(uint(i));
+		}
+	}
+
+	/* --- shooting ------------------------------------------------------- */
+
+	/* Walks a bullet out from the shooter, stopping at the first zombie or wall.
+	 * Ported from Weapon.do_damage in weapon.ts.
+	 *
+	 * The original advances a whole tile between checks, which on a diagonal steps
+	 * clean over cells the shot passes through and quietly loses the hit. This
+	 * samples at half a tile and tests each cell it enters once, so a bullet hits
+	 * everything actually in its way. Range still counts in tiles, so no weapon's
+	 * reach changes. */
+	void resolve_shot(fh_weapon@ w, double angle, double pitch) {
+		if (@w == null) return;
+		double cx = player.x, cy = player.y, cz = player.z;
+		int last_x = 0, last_y = 0, last_z = 0;
+		bool have_last = false;
+		int samples = int(w.range) * 2;
+		for (int step = 0; step <= samples; step++) {
+			int ix = fh_trunc(cx), iy = fh_trunc(cy), iz = fh_trunc(cz);
+			if (!have_last or ix != last_x or iy != last_y or iz != last_z) {
+				last_x = ix;
+				last_y = iy;
+				last_z = iz;
+				have_last = true;
+				fh_zombie@ hit = zombie_in_cell(ix, iy, iz);
+				if (@hit != null) {
+					player.total_hits += 1;
+					hit.take_damage(w.roll_damage(), player);
+					return;
+				}
+				string tile = map.get_tile_at(ix, iy, iz);
+				if (tile.starts_with("wall")) {
+					if (!w.melee and @audio != null) audio.play_unbound("foley/bullet_impacts/" + tile, cx, cy, cz, 100, CAT_WORLD);
+					return;
+				}
+			}
+			vector next = fh_move(cx, cy, cz, angle, pitch, 0.5);
+			cx = next.x;
+			cy = next.y;
+			cz = next.z;
+		}
+	}
+
+	fh_zombie@ zombie_at(double x, double y, double z) {
+		return zombie_in_cell(fh_trunc(x), fh_trunc(y), fh_trunc(z));
+	}
+
+	fh_zombie@ zombie_in_cell(int ix, int iy, int iz) {
+		for (uint i = 0; i < zombies.length(); i++) {
+			fh_zombie@ zed = zombies[i];
+			if (zed.dead) continue;
+			if (fh_trunc(zed.x) == ix and fh_trunc(zed.y) == iy and fh_trunc(zed.z) == iz) return zed;
+		}
+		return null;
+	}
+
+	/* Fires the weapon in hand, doing the client's half of the job (sounds,
+	 * ammo, recoil) as well as resolving the shot. */
+	void fire(bool trigger_held) {
+		if (!started or player.dead or player.weapons_locked) return;
+		fh_weapon@ w = player.active_weapon;
+		if (@w == null) return;
+		// Held fire only works for automatics; everything else is one shot per
+		// press, as in fire_weapon_automatic/fire_weapon_non_automatic.
+		if (trigger_held and !w.automatic) return;
+		if (!w.can_fire(player.double_tap)) return;
+		w.fire_clock.restart();
+		if (!w.melee and w.ammo < w.shot_cost) {
+			if (@audio != null) audio.play_direct(w.dry_path, 100, CAT_SELF);
+			return;
+		}
+		if (@audio != null) audio.play_direct(w.fire_path, 100, CAT_SELF);
+		if (!w.melee) {
+			w.ammo -= w.shot_cost;
+			// The spent casing lands beside you, on whatever you are standing on.
+			string tile = map.get_tile_at(player.x, player.y, player.z);
+			vector beside = fh_move(player.x, player.y, player.z, player.hfacing + 90, 0, 1);
+			if (@audio != null) audio.play_unbound("weapons/shell/" + tile, beside.x, beside.y, player.z, 30, CAT_WORLD);
+		}
+		player.total_shots += 1;
+		resolve_shot(w, player.hfacing, player.vfacing);
+		apply_recoil(w);
+	}
+
+	private void apply_recoil(fh_weapon@ w) {
+		if (w.recoil_chance <= 0) return;
+		if (random(0, 100) >= int(w.recoil_chance)) return;
+		if (@audio != null) audio.play_direct("foley/recoil", 100, CAT_SELF);
+		player.face(player.hfacing + random(-13, 13), player.vfacing + random(-13, 13), random(-13, 13));
+	}
+
+	void reload() {
+		if (player.dead or player.weapons_locked) return;
+		fh_weapon@ w = player.active_weapon;
+		if (@w == null) return;
+		if (w.melee) return;
+		if (w.ammo > 0) return;
+		if (w.reserved_ammo <= 0) {
+			if (@audio != null) audio.play_direct(w.dry_path, 100, CAT_SELF);
+			return;
+		}
+		w.reload(player.speed_cola);
+	}
+
+	/* --- grenades ------------------------------------------------------- */
+
+	/* Pulls the pin on one of the player's grenades. From here the fuse burns
+	 * whether or not they manage to throw it, which is the whole point. */
+	bool arm_grenade() {
+		if (!started or player.dead or player.grenades <= 0) return false;
+		if (@armed_grenade != null) return false;
+		player.grenades -= 1;
+		fh_grenade g;
+		g.configure(map, audio, player, this);
+		g.arm();
+		grenades.insert_last(g);
+		@armed_grenade = g;
+		message("You pull the pin from the grenade.", "match", true);
+		return true;
+	}
+
+	private fh_grenade@ armed_grenade;
+
+	bool get_holding_grenade() const property {
+		return @armed_grenade != null;
+	}
+
+	int get_grenades_left() const property {
+		return int(player.grenades);
+	}
+
+	private void advance_grenades() {
+		for (int i = int(grenades.length()) - 1; i >= 0; i--) {
+			fh_grenade@ g = grenades[uint(i)];
+			g.loop();
+			if (!g.finished) continue;
+			if (@armed_grenade == @g) @armed_grenade = null;
+			g.destroy();
+			grenades.remove_at(uint(i));
+		}
+	}
+
+	/* --- interaction ---------------------------------------------------- */
+
+	void interact() {
+		if (player.dead) {
+			// Solo with quick revive, the interact key picks you back up.
+			player.revive();
+			return;
+		}
+		// A grenade with the pin out takes priority over anything you are standing
+		// next to: the interact key throws it.
+		if (@armed_grenade != null and !armed_grenade.thrown) {
+			armed_grenade.throw_it(player.hfacing, player.vfacing);
+			return;
+		}
+		// A mission gets first refusal on the interact key: freeing a survivor,
+		// engaging a lockdown console or subduing a specimen all happen at
+		// places a map's ordinary objects don't occupy, so this never competes
+		// with a door or wall buy.
+		if (@mission != null and mission.on_interact(player)) return;
+		map_object@ o = map.get_object_in_reach(player.x, player.y, player.z);
+		if (@o == null) {
+			if (@audio != null) audio.play_direct("ui/maperror.ogg", 60, CAT_UI);
+			return;
+		}
+		o.on_interact(player, player.hfacing, player.vfacing);
+	}
+
+	/* --- per frame ------------------------------------------------------ */
+
+	void loop() {
+		if (@map == null) return;
+		for (uint i = 0; i < map.objects.length(); i++) map.objects[i].loop();
+		if (!started) return;
+		advance_pathfinding();
+		advance_grenades();
+		expire_powerups();
+		// Reap zombies whose death sound has finished. A zombie's own loop can
+		// kill the player, which ends the match and empties this list, so the
+		// index has to be rechecked after every tick.
+		for (int i = int(zombies.length()) - 1; i >= 0; i--) {
+			if (i >= int(zombies.length())) continue;
+			zombies[uint(i)].loop();
+			if (!started) return;
+			if (i < int(zombies.length()) and zombies[uint(i)].removed) {
+				zombies[uint(i)].destroy();
+				zombies.remove_at(uint(i));
+			}
+		}
+		if (@mission != null) {
+			mission.loop();
+			if (mission.failed) {
+				end();
+				return;
+			}
+			if (mission.complete) {
+				win();
+				return;
+			}
+		}
+		if (between_rounds) {
+			advance_round_break();
+			return;
+		}
+		if (total_zombies <= 0 and current_zombies <= 0) {
+			begin_round_break();
+			return;
+		}
+		if (current_zombies < max_zombies and total_zombies > 0 and spawn_timer.elapsed >= int64(spawn_interval)) {
+			spawn_timer.restart();
+			spawn_zombie();
+		}
+	}
+
+	private void begin_round_break() {
+		between_rounds = true;
+		round_phase = 0;
+		round_timer.restart();
+		if (dog_round) {
+			// Surviving a dog round always pays out, and heals you.
+			randomize_powerup(100);
+			player.hp = player.max_hp;
+		}
+		string sting = dog_round ? "rounds/dog/end.ogg" : "rounds/" + map.round_sounds + "/end.ogg";
+		message("End of round " + round + ". " + int(player.kills) + " kills, " + int(player.points) + " points.", "match", false, sting);
+		// One in four rounds after every third is a hound round.
+		next_is_dog_round = false;
+		if ((round + 1) % 3 == 0) next_is_dog_round = random(1, 100) <= 25;
+	}
+
+	/* Waits out the gap between rounds without blocking the input loop, which is
+	 * what the server does with sleep_for. */
+	private void advance_round_break() {
+		if (round_phase == 0 and round_timer.elapsed >= int64(round_gap)) {
+			round_phase = 1;
+			round_timer.restart();
+			if (player.dead) player.revive(true);
+			announce_round_start(round + 1, next_is_dog_round);
+			return;
+		}
+		if (round_phase == 1) {
+			// Hound rounds hold off until the howl has finished.
+			int64 wait_for = next_is_dog_round ? 12500 : 1200;
+			if (round_timer.elapsed < wait_for) return;
+			between_rounds = false;
+			gotten_powerups = 0;
+			setup_round(round + 1, next_is_dog_round);
+			spawn_timer.restart();
+		}
+	}
+
+	/* --- status readouts ------------------------------------------------ */
+
+	string describe_location(const string&in template) const {
+		string balanced = (player.bfacing < -30 or player.bfacing > 30) ? "unbalanced" : "balanced";
+		string result = template;
+		result = result.replace("{x}", fh_number(player.x, 1));
+		result = result.replace("{y}", fh_number(player.y, 1));
+		result = result.replace("{z}", fh_number(player.z, 1));
+		result = result.replace("{x_rounded}", fh_number(player.x, 0));
+		result = result.replace("{y_rounded}", fh_number(player.y, 0));
+		result = result.replace("{z_rounded}", fh_number(player.z, 0));
+		result = result.replace("{tile}", map.get_tile_at(player.x, player.y, player.z));
+		result = result.replace("{direction}", direction_name(player.hfacing));
+		result = result.replace("{angle}", fh_number(player.hfacing, 0));
+		result = result.replace("{pitch}", fh_number(player.vfacing, 0));
+		result = result.replace("{lean}", fh_number(player.bfacing, 0));
+		result = result.replace("{balanced}", balanced);
+		return result;
+	}
+
+	/* Zombies within a few tiles, so the player can tell how bad it is about to
+	 * get. The original's radar reports other players; offline there are none, so
+	 * it reports the things that matter.
+	 *
+	 * The long range sweep also gives the closest one's bearing and how far it
+	 * has left to come, which is what you want when you are stood in the open
+	 * listening to something work its way towards you. */
+	string describe_radar(double radius = 5) {
+		int near = 0;
+		string nearest_direction;
+		double nearest = 0;
+		bool have_nearest = false;
+		for (uint i = 0; i < zombies.length(); i++) {
+			fh_zombie@ z = zombies[i];
+			if (z.dead) continue;
+			double d = get_3d_distance(player.x, player.y, player.z, z.x, z.y, z.z);
+			if (d > radius) continue;
+			near++;
+			if (have_nearest and d >= nearest) continue;
+			have_nearest = true;
+			nearest = d;
+			nearest_direction = direction_name(calculate_angle(player.x, player.y, z.x, z.y));
+		}
+		if (near == 0) return "Nothing within " + int(radius) + " tiles.";
+		return "" + near + (near == 1 ? " zombie" : " zombies") + " within " + int(radius) + " tiles, closest to the " + nearest_direction + " at " + fh_number(nearest, 1) + " tiles.";
+	}
+
+	string describe_stats() const {
+		string who = @player.character != null ? player.character.display_name + ", round " : "Round ";
+		return who + round + ". " + int(player.points) + " points, " + int(player.kills) + " kills, " + int(player.accuracy) + " percent accuracy, " + int(player.hp) + " health.";
+	}
+}

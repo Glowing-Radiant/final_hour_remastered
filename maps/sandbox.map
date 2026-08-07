@@ -1,0 +1,132 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+	sandbox.map - open ground, with the zombies penned up.
+
+	This map exists to be watched rather than survived. You start a long way south
+	of a single barn standing alone in a field. Every zombie spawns inside that
+	barn, and the barn is sealed: the only ways out are its boarded windows, which
+	they have to break, and its four doors, which are shut until you choose to open
+	one for nothing.
+
+	So a round begins with you stood safely in the grass listening to them work.
+	You can hear which wall they are hammering on, hear a barricade give way, and
+	then hear them cross thirty tiles of open field to reach you. That is enough
+	room and enough quiet to judge how fast they actually move, which is the point.
+
+	Shift with the radar key sweeps the whole map, so you can call out a distance,
+	wait, and call it again.
+
+	The head element asks for a calm game: at most four zombies out at once, and a
+	two second gap between them, rather than the default of twenty four arriving as
+	fast as the spawns can produce them.
+
+	Things to try:
+	  - Stay put and let them come to you through the windows.
+	  - Walk up to a barn door and press your interact key. It costs nothing. Now
+	    they have a walking route and will use it in preference to smashing
+	    anything, so you can compare the two.
+	  - Stand on the water tower to the east and shoot down at them.
+
+	Platforms paint over each other in document order, so the order below matters:
+	ground first, then the barn, then the things inside and on it.
+-->
+<map bounds="-60 60 -60 60 -2 20">
+	<head>
+		<public/>
+		<rounds sounds="1"/>
+		<spawning max="4" interval="2000"/>
+	</head>
+	<body>
+		<!-- The field, and the sky over it. -->
+		<platform bounds="-60 60 -60 60 0 0" type="grass"/>
+		<platform bounds="-60 60 -60 60 1 19" type="air"/>
+
+		<!-- Ground you can hear the difference in as you cross it: a track running
+			north to the barn, gravel around it, sand at the pond, a patch of snow. -->
+		<platform bounds="-2 2 -46 -12 0 0" type="dirt"/>
+		<platform bounds="-16 16 -16 16 0 0" type="gravel"/>
+		<platform bounds="-52 -30 22 44 0 0" type="sand"/>
+		<platform bounds="-50 -32 24 42 0 0" type="deep_water"/>
+		<platform bounds="-50 -32 24 42 -1 -1" type="underwater"/>
+		<platform bounds="24 48 -48 -24 0 0" type="snow"/>
+
+		<!-- The barn. Nineteen tiles square inside, one storey, sealed. -->
+		<platform bounds="-10 10 -10 10 0 0" type="wood"/>
+		<platform bounds="-9 9 -9 9 1 7" type="air"/>
+		<platform bounds="-10 10 -10 10 8 8" type="wallwood"/>
+		<platform bounds="-10 -10 -10 10 0 7" type="wallwood"/>
+		<platform bounds="10 10 -10 10 0 7" type="wallwood"/>
+		<platform bounds="-10 10 -10 -10 0 7" type="wallwood"/>
+		<platform bounds="-10 10 10 10 0 7" type="wallwood"/>
+		<platform bounds="-8 8 -8 8 0 0" type="carpet"/>
+
+		<!-- Twelve barricades, three to a wall. Breaking one is the quickest way
+			out, and you will hear exactly which wall it happened on. -->
+		<window position="-10 -5 0" health="500"/>
+		<window position="-10 0 0" health="500"/>
+		<window position="-10 5 0" health="500"/>
+		<window position="10 -5 0" health="500"/>
+		<window position="10 0 0" health="500"/>
+		<window position="10 5 0" health="500"/>
+		<window position="-5 -10 0" health="500"/>
+		<window position="0 -10 0" health="500"/>
+		<window position="5 -10 0" health="500"/>
+		<window position="-5 10 0" health="500"/>
+		<window position="0 10 0" health="500"/>
+		<window position="5 10 0" health="500"/>
+
+		<!-- Four doors, one to a wall, free to open. Shut they are just wall, so
+			the zombies ignore them; open one and it becomes a route they prefer to
+			breaking a barricade. The south door is the one facing you. -->
+		<door bounds="-2 2 -10 -10 0 4" walltype="wallwood" tiletype="wood" minpoints="0" id="south_door"/>
+		<door bounds="-2 2 10 10 0 4" walltype="wallwood" tiletype="wood" minpoints="0" id="north_door"/>
+		<door bounds="-10 -10 -2 2 0 4" walltype="wallwood" tiletype="wood" minpoints="0" id="west_door"/>
+		<door bounds="10 10 -2 2 0 4" walltype="wallwood" tiletype="wood" minpoints="0" id="east_door"/>
+
+		<!-- Every zombie starts in here. -->
+		<zombieSpawn bounds="-8 8 -8 -4 0 0"/>
+		<zombieSpawn bounds="-8 8 4 8 0 0"/>
+		<zombieSpawn bounds="-8 -4 -3 3 0 0"/>
+		<zombieSpawn bounds="4 8 -3 3 0 0"/>
+
+		<!-- A water tower east of the barn, for shooting downwards. The ladder is
+			the column of metal at its foot; page up and page down climb it. -->
+		<platform bounds="26 32 -4 2 6 6" type="wood"/>
+		<platform bounds="26 32 -4 2 7 12" type="air"/>
+		<platform bounds="26 26 -4 2 6 9" type="wallbanister"/>
+		<platform bounds="32 32 -4 2 6 9" type="wallbanister"/>
+		<platform bounds="26 32 2 2 6 9" type="wallbanister"/>
+		<platform bounds="29 29 -5 -5 1 6" type="metal"/>
+
+		<!-- Where you start, a long walk south of the barn. -->
+		<playerSpawn bounds="-2 2 -42 -38 0 0"/>
+
+		<!-- Somewhere to spend points without going near the barn. -->
+		<wallbuy bounds="-4 -3 -40 -40 0 1" weapon_name="mp7" weapon_cost="0" ammo_cost="0"/>
+		<wallbuy bounds="3 4 -40 -40 0 1" weapon_name="dragunov_sniper" weapon_cost="0" ammo_cost="0"/>
+		<platform bounds="-5 -3 -41 -39 0 2" type="wallboard"/>
+		<platform bounds="3 5 -41 -39 0 2" type="wallboard"/>
+
+		<!-- Names for the places you can stand, so the zone key is useful for
+			working out how far you have walked. -->
+		<zone bounds="-60 60 -60 60 -2 20">an open field</zone>
+		<zone bounds="-16 16 -16 16 0 8">the gravel around the barn</zone>
+		<zone bounds="-10 10 -10 10 0 8">inside the barn</zone>
+		<zone bounds="-2 2 -46 -12 0 1">the dirt track to the barn</zone>
+		<zone bounds="-4 4 -44 -36 0 1">the supply boards, where you started</zone>
+		<zone bounds="-52 -30 22 44 0 1">the sand at the pond</zone>
+		<zone bounds="-50 -32 24 42 -2 0">the pond</zone>
+		<zone bounds="24 48 -48 -24 0 1">a field of snow</zone>
+		<zone bounds="26 32 -4 2 6 12">the top of the water tower</zone>
+		<zone bounds="29 29 -5 -5 1 6">the water tower ladder</zone>
+
+		<!-- Quiet outdoor atmosphere: wind over everything, birds in the field,
+			water at the pond, and the barn's own hollow room tone. -->
+		<soundSource bounds="-60 60 -60 60 0 19" sound="ambience/wind1.ogg" volume="14"/>
+		<soundSource bounds="-60 60 -60 60 0 6" sound="ambience/birds.ogg" volume="10"/>
+		<soundSource bounds="-54 -28 20 46 -1 6" sound="ambience/water1.ogg" volume="22"/>
+		<soundSource bounds="-10 10 -10 10 0 8" sound="ambience/room1.ogg" volume="10"/>
+		<ambience bounds="-50 -32 24 42 -2 -1" sound="ambience/water1.ogg" volume="60"/>
+		<reverb bounds="-10 10 -10 10 0 8" decayTime="1.6" density="0.5" diffusion="0.6"/>
+	</body>
+</map>

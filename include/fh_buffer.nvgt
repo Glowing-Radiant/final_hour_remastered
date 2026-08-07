@@ -1,0 +1,177 @@
+/* fh_buffer.nvgt - the message history.
+ *
+ * Ported from final-hour-client-public/libs/buffer.py. Final Hour never shows
+ * text on screen for its own sake; everything spoken is also filed into a named
+ * buffer so the player can go back over it. Chat, match events and system
+ * messages each get their own buffer, and the player moves within a buffer with
+ * comma and period and between buffers with the bracket keys.
+ */
+
+#include "fh_math.nvgt"
+
+/* How the timestamp at the end of a buffer item is spoken, from the option in
+ * chapter 1 of the gameplay documentation. */
+const int TIMESTAMP_NONE = 0;
+const int TIMESTAMP_RELATIVE = 1;
+const int TIMESTAMP_ABSOLUTE = 2;
+
+int fh_timestamp_mode = TIMESTAMP_RELATIVE;
+
+class buffer_item {
+	string text;
+	uint64 received;
+	/* Captured when the item arrives rather than reconstructed later, which
+	 * keeps the absolute timestamp honest across long sessions. */
+	string clock;
+
+	buffer_item(const string&in text) {
+		this.text = text;
+		received = ticks();
+		datetime now;
+		now.make_local(0);
+		string minute = "" + now.minute;
+		if (now.minute < 10) minute = "0" + minute;
+		clock = "" + now.hour12 + ":" + minute + " " + (now.AM ? "AM" : "PM");
+	}
+
+	string get_timestamp() const property {
+		if (fh_timestamp_mode == TIMESTAMP_NONE) return "";
+		if (fh_timestamp_mode == TIMESTAMP_ABSOLUTE) return clock;
+		return relative_time(ticks() - received);
+	}
+
+	private string relative_time(uint64 elapsed_ms) const {
+		if (elapsed_ms < 1000) return "now";
+		uint64 seconds = elapsed_ms / 1000;
+		if (seconds < 60) return "" + seconds + (seconds == 1 ? " second ago" : " seconds ago");
+		uint64 minutes = seconds / 60;
+		if (minutes < 60) return "" + minutes + (minutes == 1 ? " minute ago" : " minutes ago");
+		uint64 hours = minutes / 60;
+		if (hours < 24) return "" + hours + (hours == 1 ? " hour ago" : " hours ago");
+		uint64 days = hours / 24;
+		return "" + days + (days == 1 ? " day ago" : " days ago");
+	}
+
+	string spoken() const {
+		string stamp = timestamp;
+		if (stamp.is_empty()) return text;
+		return text + ", " + stamp;
+	}
+}
+
+class message_buffer {
+	string name;
+	buffer_item@[] items;
+	int index = -1;
+	bool muted = false;
+	/* Sound played when something arrives here. */
+	string earcon;
+	uint capacity = 500;
+
+	message_buffer(const string&in name, const string&in earcon = "") {
+		this.name = name;
+		this.earcon = earcon;
+	}
+
+	void add(const string&in text) {
+		buffer_item item(text);
+		items.insert_last(item);
+		while (items.length() > capacity) items.remove_at(0);
+		index = int(items.length()) - 1;
+	}
+
+	bool get_is_empty() const property {
+		return items.length() == 0;
+	}
+
+	string speak_current() {
+		if (items.length() == 0) return "";
+		if (index < 0) index = 0;
+		if (index >= int(items.length())) index = int(items.length()) - 1;
+		return items[index].spoken();
+	}
+
+	/* Moves within the buffer. Returns the text to speak, or "" at an edge. */
+	string move(int delta) {
+		if (items.length() == 0) return "";
+		int target = index + delta;
+		if (target < 0) target = 0;
+		if (target >= int(items.length())) target = int(items.length()) - 1;
+		index = target;
+		return items[index].spoken();
+	}
+
+	string jump_first() {
+		if (items.length() == 0) return "";
+		index = 0;
+		return items[index].spoken();
+	}
+
+	string jump_last() {
+		if (items.length() == 0) return "";
+		index = int(items.length()) - 1;
+		return items[index].spoken();
+	}
+
+	void clear() {
+		items.resize(0);
+		index = -1;
+	}
+
+	string export_text() const {
+		string result;
+		for (uint i = 0; i < items.length(); i++) result += items[i].text + "\r\n";
+		return result;
+	}
+}
+
+class buffer_set {
+	message_buffer@[] buffers;
+	int current = 0;
+
+	message_buffer@ add(const string&in name, const string&in earcon = "") {
+		message_buffer b(name, earcon);
+		buffers.insert_last(b);
+		return b;
+	}
+
+	message_buffer@ get(const string&in name) {
+		for (uint i = 0; i < buffers.length(); i++) {
+			if (buffers[i].name == name) return buffers[i];
+		}
+		return add(name);
+	}
+
+	message_buffer@ get_active() property {
+		if (buffers.length() == 0) return null;
+		if (current < 0) current = 0;
+		if (current >= int(buffers.length())) current = int(buffers.length()) - 1;
+		return buffers[current];
+	}
+
+	/* Cycles between buffers, skipping empty ones so the player is not walked
+	 * through a wall of silence. */
+	string cycle(int delta) {
+		if (buffers.length() == 0) return "";
+		int start = current;
+		for (uint attempt = 0; attempt < buffers.length(); attempt++) {
+			current += delta;
+			if (current < 0) current = int(buffers.length()) - 1;
+			if (current >= int(buffers.length())) current = 0;
+			if (!buffers[current].is_empty or current == start) break;
+		}
+		message_buffer@ b = active;
+		if (@b == null) return "";
+		string text = b.speak_current();
+		return b.name + (text.is_empty() ? ", empty" : ", " + text);
+	}
+
+	string export_all() const {
+		string result;
+		for (uint i = 0; i < buffers.length(); i++) {
+			if (buffers[i].is_empty) continue;
+			result += "=== " + buffers[i].name + " ===\r\n" + buffers[i].export_text() + "\r\n";
+		}
+		return result;
+	}
+}

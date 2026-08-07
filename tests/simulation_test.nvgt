@@ -1,0 +1,212 @@
+#include "fh_options.nvgt"
+/* Headless smoke test: loads the offline map, starts a match and drives the
+ * simulation for a while without a keyboard, reporting what happened. */
+
+#include "fh_math.nvgt"
+#include "fh_audio.nvgt"
+#include "fh_map.nvgt"
+#include "fh_map_loader.nvgt"
+#include "fh_objects.nvgt"
+#include "fh_weapons.nvgt"
+#include "fh_entity.nvgt"
+#include "fh_astar.nvgt"
+#include "fh_grenade.nvgt"
+#include "fh_zombie.nvgt"
+#include "fh_game.nvgt"
+#include "fh_camera.nvgt"
+#include "fh_buffer.nvgt"
+
+sound_manager audio;
+weapon_library weapons;
+buffer_set buffers;
+
+void main() {
+	// Tests live in tests/, but the game's data, maps and weapon definitions are
+	// addressed relative to the project root, so step up if we started below it.
+	if (!directory_exists("data")) chdir("..");
+	show_window("Final Hour simulation test");
+	audio.init(true);
+	// Keep the test quiet; we are checking logic, not listening.
+	audio.set_category_volume(CAT_MUSIC, 0);
+	audio.set_category_volume(CAT_AMBIENCE, 0);
+	println("weapons loaded: " + weapons.load_all(audio));
+	println("  m1911 known: " + weapons.exists("m1911") + ", knife: " + weapons.exists("knife"));
+
+	map_loader loader;
+	world_map@ map = loader.load("maps/offline.map", audio);
+	if (@map == null) {
+		println("MAP LOAD FAILED: " + loader.error);
+		return;
+	}
+	println("map: " + map.name + " bounds " + map.bounds.to_string());
+	println("  rasterised=" + map.rasterised + " tile types=" + map.tile_type_count);
+	println("  platforms=" + map.platforms.length() + " zones=" + map.zones.length() + " reverbs=" + map.reverbs.length());
+	println("  sources=" + map.sources.length() + " ambiences=" + map.ambiences.length() + " musics=" + map.musics.length());
+	println("  player spawns=" + map.player_spawns.length() + " zombie spawns=" + map.zombie_spawns.length());
+	println("  objects=" + map.objects.length());
+	int doors = 0, buys = 0, windows = 0, perks = 0, switches = 0;
+	for (uint i = 0; i < map.objects.length(); i++) {
+		map_object@ o = map.objects[i];
+		map_door@ d = cast<map_door>(o);
+		map_wallbuy@ wb = cast<map_wallbuy>(o);
+		map_window@ win = cast<map_window>(o);
+		map_perk_machine@ pm = cast<map_perk_machine>(o);
+		map_power_switch@ ps = cast<map_power_switch>(o);
+		if (@d != null) doors++;
+		else if (@wb != null) buys++;
+		else if (@win != null) windows++;
+		else if (@pm != null) perks++;
+		else if (@ps != null) switches++;
+	}
+	println("  doors=" + doors + " wallbuys=" + buys + " windows=" + windows + " perk machines=" + perks + " power switches=" + switches);
+
+	// Spot check the geometry the map is supposed to have.
+	println("tile at spawn area (0,-8,0): [" + map.get_tile_at(0, -8, 0) + "]");
+	println("tile at south wall (-12,-2,0): [" + map.get_tile_at(-12, -2, 0) + "]");
+	println("tile in closed doorway (0,0,0): [" + map.get_tile_at(0, 0, 0) + "]");
+	println("tile outside (0,-20,0): [" + map.get_tile_at(0, -20, 0) + "]");
+	println("tile on catwalk (8,-8,4): [" + map.get_tile_at(8, -8, 4) + "]");
+	println("tile on ladder (10,-10,2): [" + map.get_tile_at(10, -10, 2) + "]");
+	println("tile above floor (0,-8,3): [" + map.get_tile_at(0, -8, 3) + "]");
+	println("tile in pond (-18,18,-1): [" + map.get_tile_at(-18, 18, -1) + "]");
+	println("zone at spawn: [" + map.get_zone_at(0, -8, 0) + "]");
+	println("zone on catwalk: [" + map.get_zone_at(8, -8, 4) + "]");
+
+	fh_player player;
+	player.configure(map, audio, "you");
+	println("player made");
+	fh_camera camera;
+	camera.configure(map, audio);
+	println("camera made");
+	fh_game game;
+	game.configure(map, audio, weapons, player, buffers);
+	println("game made");
+	try {
+		camera.set_focus(player);
+	} catch {
+		println("EXCEPTION in set_focus: " + get_exception_info() + " in " + get_exception_function());
+	}
+	println("focus set");
+	try {
+		game.start();
+	} catch {
+		println("EXCEPTION in start: " + get_exception_info() + " in " + get_exception_function());
+	}
+	println("game started");
+	println("started at " + player.x + ", " + player.y + ", " + player.z + " with " + player.weapons.length() + " weapons, slot " + player.active_slot);
+	for (uint i = 0; i < player.weapons.length(); i++) {
+		fh_weapon@ w = player.weapons[i];
+		println("  " + w.name + ": melee=" + w.melee + " auto=" + w.automatic + " dmg=" + int(w.damage) + " range=" + int(w.range) + " mag=" + int(w.max_ammo) + " reserve=" + int(w.max_reserved_ammo) + " fire_time=" + int(w.fire_time) + "ms reload=" + int(w.reload_time) + "ms");
+	}
+
+	// Give the player enough points to exercise the shops.
+	player.points = 100000;
+	println("--- interacting with everything in the map ---");
+	for (uint i = 0; i < map.objects.length(); i++) {
+		map_object@ o = map.objects[i];
+		vector c = o.area.centre;
+		bool did = o.on_interact(player, 0, 0);
+		println("  object " + o.id + " at " + c.x + "," + c.y + "," + c.z + " interact=" + did);
+	}
+	println("power on: " + map.power_on + ", points left " + int(player.points) + ", weapons " + player.weapons.length());
+	// Now that the power is on, try the perk machines again.
+	for (uint i = 0; i < map.objects.length(); i++) {
+		map_perk_machine@ pm = cast<map_perk_machine>(map.objects[i]);
+		if (@pm == null) continue;
+		pm.on_interact(player, 0, 0);
+	}
+	string held;
+	for (uint i = 0; i < player.perks.length(); i++) {
+		if (player.perks[i].is_empty()) continue;
+		held += (held.is_empty() ? "" : ", ") + player.perks[i];
+	}
+	println("perks: [" + held + "] max hp now " + int(player.max_hp));
+
+	// Make the auto player lethal so that rounds actually turn over inside the
+	// length of a test run, exercising round transitions, hound rounds and
+	// powerup drops.
+	for (uint i = 0; i < player.weapons.length(); i++) player.weapons[i].damage = 100000;
+	player.max_hp = 100000;
+	player.hp = 100000;
+	println("--- grenades ---");
+	println("carrying " + game.grenades_left + " grenades");
+	println("arm: " + game.arm_grenade() + ", holding=" + game.holding_grenade + ", left=" + game.grenades_left);
+	game.interact();  // throws it
+	println("thrown; in flight=" + game.grenades.length());
+	uint64 gt = ticks();
+	while (game.grenades.length() > 0 and ticks() - gt < 6000) {
+		wait(5);
+		game.loop();
+		audio.loop();
+	}
+	println("after fuse: in flight=" + game.grenades.length() + ", player hp " + int(player.hp) + ", holding=" + game.holding_grenade);
+	player.hp = player.max_hp;
+
+	println("--- running the match ---");
+	uint64 started_at = ticks();
+	int frames = 0;
+	int last_round = 0;
+	int shots = 0;
+	timer shoot_clock;
+	while (ticks() - started_at < 100000) {
+		wait(5);
+		frames++;
+		if (frames % 400 == 0) println("    tick " + frames + " t=" + (ticks() - started_at) + " zombies=" + game.zombies.length() + " sounds=" + audio.active_count + " round=" + game.round);
+		try {
+		audio.loop();
+		player.loop();
+		game.loop();
+		// Shoot at whatever is closest every so often, to work the weapon and
+		// damage paths and to keep the rounds moving.
+		if (shoot_clock.elapsed > 60) {
+			shoot_clock.restart();
+			fh_zombie@ nearest = null;
+			double best = 0;
+			for (uint i = 0; i < game.zombies.length(); i++) {
+				if (game.zombies[i].dead) continue;
+				double d = get_3d_distance(player.x, player.y, player.z, game.zombies[i].x, game.zombies[i].y, game.zombies[i].z);
+				if (@nearest == null or d < best) {
+					@nearest = game.zombies[i];
+					best = d;
+				}
+			}
+			if (@nearest != null) {
+				player.face(calculate_angle(player.x, player.y, nearest.x, nearest.y), 0, 0);
+				player.active_weapon.ammo = player.active_weapon.max_ammo;
+				game.fire(false);
+				shots++;
+			}
+		}
+		if (game.round != last_round) {
+			last_round = game.round;
+			println("  round " + game.round + (game.dog_round ? " (hounds)" : "") + ": " + int(game.total_zombies) + " to spawn, " + int(game.current_zombies) + " alive, player hp " + int(player.hp) + ", points " + int(player.points));
+		}
+		if (game.over) {
+			println("  the match ended");
+			break;
+		}
+		} catch {
+			println("EXCEPTION at frame " + frames + ": " + get_exception_info() + " in " + get_exception_function());
+			break;
+		}
+	}
+	println("frames=" + frames + " shots=" + shots + " kills=" + int(player.kills) + " points=" + int(player.points) + " hp=" + int(player.hp));
+	println("zombies alive=" + game.zombies.length() + " round=" + game.round);
+	println("active sounds=" + audio.active_count);
+	int broken = 0;
+	for (uint i = 0; i < map.objects.length(); i++) {
+		map_window@ w = cast<map_window>(map.objects[i]);
+		if (@w != null and w.open) broken++;
+	}
+	println("broken windows=" + broken);
+	for (uint i = 0; i < game.zombies.length() and i < 8; i++) {
+		fh_zombie@ z = game.zombies[i];
+		println("  zombie " + z.name + " at " + int(z.x) + "," + int(z.y) + "," + int(z.z) + " hp " + int(z.hp) + " target=" + z.has_target + " waiting=" + z.waiting_for_path + " at_end=" + z.at_path_end);
+	}
+	println("radar: " + game.describe_radar(8));
+	println("stats: " + game.describe_stats());
+	println("location: " + game.describe_location(DEFAULT_LOCATION_TEMPLATE));
+	message_buffer@ b = buffers.get("match");
+	println("match buffer has " + b.items.length() + " items; last: " + b.speak_current());
+	println("DONE");
+}

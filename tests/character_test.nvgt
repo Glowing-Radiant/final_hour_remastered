@@ -1,0 +1,176 @@
+/* Character test: do the four voices exist, and do they speak on cue?
+ *
+ * Checks every character has every category of line, then drives a match and
+ * makes each trigger fire in turn - killing something, running a magazine dry,
+ * failing to afford a purchase, buying one, going down, getting back up - and
+ * confirms a line actually started each time.
+ *
+ * Also checks the two rules that stop them being annoying: the shared cooldown,
+ * and a new line cutting off the one before it.
+ *
+ * Deliberately quick; about fifteen seconds, unlike the soak tests.
+ */
+
+#include "fh_math.nvgt"
+#include "fh_paths.nvgt"
+#include "fh_audio.nvgt"
+#include "fh_map.nvgt"
+#include "fh_map_loader.nvgt"
+#include "fh_objects.nvgt"
+#include "fh_weapons.nvgt"
+#include "fh_character.nvgt"
+#include "fh_entity.nvgt"
+#include "fh_astar.nvgt"
+#include "fh_grenade.nvgt"
+#include "fh_zombie.nvgt"
+#include "fh_game.nvgt"
+#include "fh_camera.nvgt"
+#include "fh_buffer.nvgt"
+
+sound_manager audio;
+weapon_library weapons;
+buffer_set buffers;
+int failures = 0;
+
+void check(const string&in what, bool ok) {
+	println((ok ? "  ok   " : "  FAIL ") + what);
+	if (!ok) failures++;
+}
+
+void main() {
+	show_window("Final Hour character test");
+	audio.init(false);
+	audio.set_category_volume(CAT_MUSIC, 0);
+	audio.set_category_volume(CAT_AMBIENCE, 0);
+	// Silent, so a test run is not four minutes of shouting.
+	audio.set_category_volume(CAT_SELF, 0);
+	audio.set_category_volume(CAT_UI, 0);
+	audio.set_category_volume(CAT_ZOMBIES, 0);
+	weapons.load_all(audio);
+
+	println("--- the four voice sets ---");
+	string[] categories = { SAY_KILL, SAY_DEATH, SAY_REVIVE, SAY_AMMO_OUT, SAY_GET_WEAPON, SAY_NO_MONEY, SAY_BOX_MOVE };
+	for (uint c = 0; c < FH_CHARACTER_IDS.length(); c++) {
+		string id = FH_CHARACTER_IDS[c];
+		int missing = 0;
+		for (uint k = 0; k < categories.length(); k++) {
+			if (audio.exists("characters/" + id + "/" + categories[k])) continue;
+			println("    missing: " + id + "/" + categories[k]);
+			missing++;
+		}
+		check(character_display_name(id) + " has all " + categories.length() + " kinds of line", missing == 0);
+	}
+	check("an unknown id falls back to a real character", character_is_valid("nonsense"));
+
+	println("--- the cooldown, and one voice at a time ---");
+	fh_character voice;
+	voice.configure(audio, CHARACTER_DEMPSEY);
+	check("a line starts", voice.say(SAY_KILL));
+	check("a second line straight after is refused", !voice.say(SAY_KILL));
+	check("but one that must be heard is not", voice.say(SAY_DEATH, VOCAL_ALWAYS));
+	voice.say_after(50, SAY_REVIVE, VOCAL_ALWAYS);
+	wait(80);
+	voice.loop();
+	check("a queued line is said once its delay is up", voice.speaking);
+	voice.silence();
+	check("silence stops them", !voice.speaking);
+
+	println("--- triggers, during a match ---");
+	map_loader loader;
+	world_map@ map = loader.load(fh_asset("maps/offline.map"), audio);
+	if (@map == null) {
+		println("MAP LOAD FAILED: " + loader.error);
+		return;
+	}
+	fh_player player;
+	player.configure(map, audio, "you");
+	fh_camera camera;
+	camera.configure(map, audio);
+	fh_game game;
+	game.configure(map, audio, weapons, player, buffers);
+	game.preferred_character = CHARACTER_RICHTOFEN;
+	camera.set_focus(player);
+	game.start();
+	check("a character was dealt at the start of the match", @player.character != null);
+	check("the requested character was honoured", @player.character != null and player.character.id == CHARACTER_RICHTOFEN);
+	check("the match announced who you are", buffer_mentions("Richtofen"));
+
+	// Killing something. Forced rather than left to the 35% chance.
+	player.character.silence();
+	player.say_after(10, SAY_KILL, VOCAL_ALWAYS);
+	wait(40);
+	player.loop();
+	check("a kill line can be said", player.character.speaking);
+
+	// An empty magazine, which the character notices for you. The checks above just
+	// spent the shared cooldown, so wait it out first.
+	player.character.silence();
+	wait(VOCAL_COOLDOWN + 50);
+	fh_weapon@ held = player.active_weapon;
+	held.ammo = 0;
+	player.loop();
+	check("running dry is remarked on", player.character.speaking);
+	bool repeated = false;
+	player.character.silence();
+	player.loop();
+	repeated = player.character.speaking;
+	check("and not said again every frame", !repeated);
+	held.ammo = held.max_ammo;
+
+	// Failing to afford something, then affording it.
+	map_wallbuy@ shop = find_wallbuy(map);
+	check("the map has a wall buy to test with", @shop != null);
+	if (@shop != null) {
+		player.character.silence();
+		player.points = 0;
+		wait(VOCAL_COOLDOWN + 50);
+		player.use_wallbuy(shop);
+		check("being unable to afford something is remarked on", player.character.speaking);
+
+		player.character.silence();
+		player.points = 100000;
+		wait(VOCAL_COOLDOWN + 50);
+		player.use_wallbuy(shop);
+		check("so is buying it", player.character.speaking);
+	}
+
+	// Going down, and getting back up.
+	player.character.silence();
+	player.take_damage(player.hp + 1);
+	check("dying is remarked on", player.character.speaking);
+	player.character.silence();
+	player.revive(true);
+	check("so is being revived", player.character.speaking);
+
+	println("--- every character can be dealt ---");
+	dictionary seen;
+	for (int i = 0; i < 200; i++) seen.set(random_character_id(), true);
+	check("random assignment reaches all four", seen.get_size() == FH_CHARACTER_IDS.length());
+
+	println("");
+	if (failures == 0) println("ALL CHECKS PASSED");
+	else println("" + failures + " CHECK(S) FAILED");
+	println("DONE");
+}
+
+bool character_is_valid(const string&in id) {
+	fh_character c;
+	c.configure(audio, id);
+	return is_character_id(c.id);
+}
+
+bool buffer_mentions(const string&in text) {
+	message_buffer@ b = buffers.get("match");
+	for (uint i = 0; i < b.items.length(); i++) {
+		if (b.items[i].text.find(text) >= 0) return true;
+	}
+	return false;
+}
+
+map_wallbuy@ find_wallbuy(world_map@ map) {
+	for (uint i = 0; i < map.objects.length(); i++) {
+		map_wallbuy@ w = cast<map_wallbuy>(map.objects[i]);
+		if (@w != null) return w;
+	}
+	return null;
+}

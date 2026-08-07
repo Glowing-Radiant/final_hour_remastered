@@ -1,0 +1,269 @@
+/* fh_astar.nvgt - pathfinding for zombies.
+ *
+ * Ported from final-hour-client-public/libs/astar.py and its twin in
+ * final-hour-server-public/libs/astar/, including the movement set: the eight
+ * horizontal neighbours plus straight up and straight down, uniform step cost,
+ * and a euclidean heuristic.
+ *
+ * Two things this does not copy from the original.
+ *
+ * NVGT ships a pathfinder, but its callback returns a traversal cost with no way
+ * to say "impassable": zero is treated as free and even a huge cost is crossed
+ * when nothing cheaper exists. Walls have to be absolute or zombies walk through
+ * them, so this is a real A* over the map's tile grid.
+ *
+ * And the search is resumable. AngelScript manages on the order of a million
+ * simple operations a second, so a search that expands a few thousand nodes costs
+ * tens of milliseconds - enough to be heard as a stutter if it happens inside one
+ * frame. The original dealt with this by giving A* a 50 millisecond timeout on the
+ * client and running it asynchronously on the server. Here the caller advances a
+ * search a few hundred nodes at a time, so the cost is spread across frames and
+ * the game loop stays smooth however hopeless the search turns out to be.
+ *
+ * The search is also confined to a box around the start and the goal, which keeps
+ * the working set small no matter how large the map is.
+ */
+
+#include "fh_math.nvgt"
+#include "fh_map.nvgt"
+
+/* How far outside the straight line between start and goal the search may stray.
+ * Generous enough to walk around a building, small enough to stay cheap. */
+const int ASTAR_PADDING_XY = 22;
+const int ASTAR_PADDING_Z = 6;
+/* Hard ceiling on expanded nodes for one search, after which it is declared
+ * hopeless. Roughly the whole of a small map's walkable area. */
+const int ASTAR_MAX_NODES = 5000;
+
+const int ASTAR_WORKING = 0;
+const int ASTAR_FOUND = 1;
+const int ASTAR_FAILED = -1;
+
+class fh_astar {
+	world_map@ map;
+	/* The result, valid after step returns ASTAR_FOUND. */
+	vector[] path;
+	int nodes_expanded = 0;
+
+	/* Per cell state for the current search region. Reused between searches; the
+	 * stamp array means it never has to be cleared. */
+	private int[] stamp;
+	private int[] parent;
+	private double[] gscore;
+	private int generation = 0;
+	private int rx = 0, ry = 0, rz = 0;    // region origin
+	private int rw = 0, rh = 0, rd = 0;    // region size
+
+	/* A binary heap of open cells, ordered by f score. */
+	private int[] heap_cell;
+	private double[] heap_f;
+	private int heap_size = 0;
+
+	private bool running = false;
+	private int goal_cell = -1;
+	private int goal_x = 0, goal_y = 0, goal_z = 0;
+
+	void configure(world_map@ map) {
+		@this.map = map;
+	}
+
+	bool get_busy() const property {
+		return running;
+	}
+
+	/* Starts a search. Returns false if it is hopeless before it begins, in which
+	 * case there is nothing to step. */
+	bool begin(int sx, int sy, int sz, int ex, int ey, int ez) {
+		running = false;
+		path.resize(0);
+		nodes_expanded = 0;
+		if (@map == null) return false;
+		if (!map.in_bounds(sx, sy, sz) or !map.in_bounds(ex, ey, ez)) return false;
+		if (map.is_unwalkable_cell(sx, sy, sz) or map.is_unwalkable_cell(ex, ey, ez)) return false;
+		if (sx == ex and sy == ey and sz == ez) return false;
+		if (!prepare_region(sx, sy, sz, ex, ey, ez)) return false;
+		generation++;
+		heap_size = 0;
+		int start = index_of(sx, sy, sz);
+		goal_cell = index_of(ex, ey, ez);
+		if (start < 0 or goal_cell < 0) return false;
+		goal_x = ex;
+		goal_y = ey;
+		goal_z = ez;
+		stamp[uint(start)] = generation;
+		parent[uint(start)] = -1;
+		gscore[uint(start)] = 0;
+		heap_push(start, heuristic(sx, sy, sz));
+		running = true;
+		return true;
+	}
+
+	/* Advances the search by at most budget expansions. */
+	int step(int budget) {
+		if (!running) return ASTAR_FAILED;
+		// The original's neighbour set: eight around, then down and up.
+		int[] dx = { 0, -1, -1, -1, 0, 1, 1, 1, 0, 0 };
+		int[] dy = { 1, 1, 0, -1, -1, -1, 0, 1, 0, 0 };
+		int[] dz = { 0, 0, 0, 0, 0, 0, 0, 0, -1, 1 };
+		int spent = 0;
+		while (heap_size > 0 and spent < budget) {
+			int current = heap_pop();
+			if (current == goal_cell) {
+				build_path();
+				running = false;
+				return ASTAR_FOUND;
+			}
+			spent++;
+			nodes_expanded++;
+			if (nodes_expanded > ASTAR_MAX_NODES) {
+				running = false;
+				return ASTAR_FAILED;
+			}
+			int cx = rx + (current % rw);
+			int cy = ry + ((current / rw) % rh);
+			int cz = rz + (current / (rw * rh));
+			double base = gscore[uint(current)];
+			for (uint n = 0; n < 10; n++) {
+				int nx = cx + dx[n], ny = cy + dy[n], nz = cz + dz[n];
+				if (nx < rx or nx >= rx + rw or ny < ry or ny >= ry + rh or nz < rz or nz >= rz + rd) continue;
+				int neighbour = ((nz - rz) * rh + (ny - ry)) * rw + (nx - rx);
+				double tentative = base + 10;
+				if (stamp[uint(neighbour)] == generation and gscore[uint(neighbour)] <= tentative) continue;
+				if (map.is_unwalkable_cell(nx, ny, nz)) continue;
+				stamp[uint(neighbour)] = generation;
+				gscore[uint(neighbour)] = tentative;
+				parent[uint(neighbour)] = current;
+				heap_push(neighbour, tentative + heuristic(nx, ny, nz));
+			}
+		}
+		if (heap_size == 0) {
+			running = false;
+			return ASTAR_FAILED;
+		}
+		return ASTAR_WORKING;
+	}
+
+	void cancel() {
+		running = false;
+		path.resize(0);
+	}
+
+	/* Runs a search to completion. Only for tools and tests; the game always
+	 * steps a search so that no single frame pays for all of it. */
+	vector[]@ find_now(int sx, int sy, int sz, int ex, int ey, int ez) {
+		if (!begin(sx, sy, sz, ex, ey, ez)) {
+			path.resize(0);
+			return path;
+		}
+		while (step(1000) == ASTAR_WORKING) {}
+		return path;
+	}
+
+	private double heuristic(int x, int y, int z) const {
+		return get_3d_distance(x, y, z, goal_x, goal_y, goal_z) * 10;
+	}
+
+	/* Sizes the search region around the two endpoints and makes sure the state
+	 * arrays are big enough for it. */
+	private bool prepare_region(int sx, int sy, int sz, int ex, int ey, int ez) {
+		int minx = (sx < ex ? sx : ex) - ASTAR_PADDING_XY;
+		int maxx = (sx > ex ? sx : ex) + ASTAR_PADDING_XY;
+		int miny = (sy < ey ? sy : ey) - ASTAR_PADDING_XY;
+		int maxy = (sy > ey ? sy : ey) + ASTAR_PADDING_XY;
+		int minz = (sz < ez ? sz : ez) - ASTAR_PADDING_Z;
+		int maxz = (sz > ez ? sz : ez) + ASTAR_PADDING_Z;
+		if (minx < int(floor(map.bounds.minx))) minx = int(floor(map.bounds.minx));
+		if (maxx > int(ceil(map.bounds.maxx))) maxx = int(ceil(map.bounds.maxx));
+		if (miny < int(floor(map.bounds.miny))) miny = int(floor(map.bounds.miny));
+		if (maxy > int(ceil(map.bounds.maxy))) maxy = int(ceil(map.bounds.maxy));
+		if (minz < int(floor(map.bounds.minz))) minz = int(floor(map.bounds.minz));
+		if (maxz > int(ceil(map.bounds.maxz))) maxz = int(ceil(map.bounds.maxz));
+		rx = minx;
+		ry = miny;
+		rz = minz;
+		rw = maxx - minx + 1;
+		rh = maxy - miny + 1;
+		rd = maxz - minz + 1;
+		if (rw <= 0 or rh <= 0 or rd <= 0) return false;
+		uint cells = uint(rw) * uint(rh) * uint(rd);
+		if (stamp.length() < cells) {
+			stamp.resize(cells);
+			parent.resize(cells);
+			gscore.resize(cells);
+			for (uint i = 0; i < cells; i++) stamp[i] = 0;
+			generation = 0;
+		}
+		return true;
+	}
+
+	private int index_of(int x, int y, int z) const {
+		if (x < rx or x >= rx + rw or y < ry or y >= ry + rh or z < rz or z >= rz + rd) return -1;
+		return ((z - rz) * rh + (y - ry)) * rw + (x - rx);
+	}
+
+	private void build_path() {
+		int[] reversed;
+		int at = goal_cell;
+		while (at >= 0) {
+			reversed.insert_last(at);
+			at = parent[uint(at)];
+		}
+		path.resize(0);
+		// Walk back out, dropping the start cell: the caller already stands there.
+		for (int i = int(reversed.length()) - 2; i >= 0; i--) {
+			int cell = reversed[uint(i)];
+			path.insert_last(vector(
+				float(rx + (cell % rw)),
+				float(ry + ((cell / rw) % rh)),
+				float(rz + (cell / (rw * rh)))
+			));
+		}
+	}
+
+	/* --- the heap ------------------------------------------------------- */
+
+	private void heap_push(int cell, double f) {
+		if (heap_size >= int(heap_cell.length())) {
+			heap_cell.resize(uint(heap_size + 512));
+			heap_f.resize(uint(heap_size + 512));
+		}
+		int i = heap_size;
+		heap_cell[uint(i)] = cell;
+		heap_f[uint(i)] = f;
+		heap_size++;
+		while (i > 0) {
+			int p = (i - 1) / 2;
+			if (heap_f[uint(p)] <= heap_f[uint(i)]) break;
+			swap_heap(p, i);
+			i = p;
+		}
+	}
+
+	private int heap_pop() {
+		int top = heap_cell[0];
+		heap_size--;
+		if (heap_size > 0) {
+			heap_cell[0] = heap_cell[uint(heap_size)];
+			heap_f[0] = heap_f[uint(heap_size)];
+			int i = 0;
+			while (true) {
+				int l = i * 2 + 1, r = l + 1, best = i;
+				if (l < heap_size and heap_f[uint(l)] < heap_f[uint(best)]) best = l;
+				if (r < heap_size and heap_f[uint(r)] < heap_f[uint(best)]) best = r;
+				if (best == i) break;
+				swap_heap(best, i);
+				i = best;
+			}
+		}
+		return top;
+	}
+
+	private void swap_heap(int a, int b) {
+		int cell = heap_cell[uint(a)];
+		double f = heap_f[uint(a)];
+		heap_cell[uint(a)] = heap_cell[uint(b)];
+		heap_f[uint(a)] = heap_f[uint(b)];
+		heap_cell[uint(b)] = cell;
+		heap_f[uint(b)] = f;
+	}
+}

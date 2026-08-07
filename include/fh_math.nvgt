@@ -1,0 +1,135 @@
+/* fh_math.nvgt - coordinate and movement math for Final Hour.
+ *
+ * Ported from the python client's libs/movement.py (and its js twin,
+ * final-hour-server-public/libs/movement.ts) so that the geometry of the
+ * NVGT port is bit-for-bit compatible with the original game and its maps.
+ *
+ * Coordinate system: positive x is east, positive y is north, positive z is up.
+ * Facing is measured in degrees clockwise from north, so north is 0, east is
+ * 90, south is 180 and west is 270. Pitch is degrees above (positive) or below
+ * (negative) the horizon.
+ */
+
+const double FH_PI = 3.1415926535897932384626433832795;
+
+const double DIR_NORTH = 0;
+const double DIR_NORTHEAST = 45;
+const double DIR_EAST = 90;
+const double DIR_SOUTHEAST = 135;
+const double DIR_SOUTH = 180;
+const double DIR_SOUTHWEST = 225;
+const double DIR_WEST = 270;
+const double DIR_NORTHWEST = 315;
+
+const string[] FH_DIRECTION_NAMES = {
+	"north", "north northeast", "northeast", "east northeast",
+	"east", "east southeast", "southeast", "south southeast",
+	"south", "south southwest", "southwest", "west southwest",
+	"west", "west northwest", "northwest", "north northwest"
+};
+
+double radians(double degrees) {
+	return degrees * FH_PI / 180.0;
+}
+
+double degrees_of(double rad) {
+	return rad * 180.0 / FH_PI;
+}
+
+/* Wraps an angle into the range [0, 360). */
+double wrap_angle(double deg) {
+	deg = deg % 360.0;
+	if (deg < 0) deg += 360.0;
+	return deg;
+}
+
+/* Clamps a pitch or bank angle into the range [-90, 90], matching
+ * entity.face() in the python client. */
+double wrap_tilt(double deg) {
+	double d = (deg + 90.0) % 181.0;
+	if (d < 0) d += 181.0;
+	return d - 90.0;
+}
+
+/* Translates a point one step (times factor) along the given facing and pitch.
+ * This is the single source of truth for every kind of movement in the game:
+ * walking, strafing, bullet travel and grenade flight all go through it. */
+vector fh_move(double x, double y, double z, double deg, double pitch = 0.0, double factor = 1.0) {
+	double steplength = factor * cos(radians(pitch));
+	vector r;
+	r.x = x + steplength * sin(radians(deg));
+	r.y = y + steplength * cos(radians(deg));
+	r.z = z + factor * sin(radians(pitch));
+	return r;
+}
+
+vector fh_move(const vector&in origin, double deg, double pitch = 0.0, double factor = 1.0) {
+	return fh_move(origin.x, origin.y, origin.z, deg, pitch, factor);
+}
+
+/* Returns the facing you would need in order to look from (x1, y1) towards
+ * (x2, y2), optionally expressed relative to an existing facing.
+ *
+ * This deliberately does not reproduce calculate_angle from the original
+ * movement.py and movement.ts. Those compute 270 minus atan2(dy, dx), which maps
+ * east to 270 and north to 180 - the reciprocal of the bearing - while their own
+ * special case for dx of zero returns 0 for north. The two branches disagree, so
+ * the function is simply wrong, and everything that consumed it (zombie facing,
+ * the direction the radar reports) was wrong with it.
+ *
+ * The correct bearing is the exact inverse of fh_move, which steps by sin of the
+ * angle in x and cos of the angle in y, so the angle is atan2(dx, dy). */
+double calculate_angle(double x1, double y1, double x2, double y2, double deg = 0.0) {
+	double dx = x2 - x1;
+	double dy = y2 - y1;
+	if (dx == 0 and dy == 0) return wrap_angle(-deg);
+	return wrap_angle(degrees_of(atan2(dx, dy)) - deg);
+}
+
+double get_1d_distance(double a, double b) {
+	return abs(a - b);
+}
+
+double get_2d_distance(double x1, double y1, double x2, double y2) {
+	double x = x1 - x2;
+	double y = y1 - y2;
+	return sqrt(x * x + y * y);
+}
+
+double get_3d_distance(double x1, double y1, double z1, double x2, double y2, double z2) {
+	double x = x1 - x2;
+	double y = y1 - y2;
+	double z = z1 - z2;
+	return sqrt(x * x + y * y + z * z);
+}
+
+double get_3d_distance(const vector&in a, const vector&in b) {
+	return get_3d_distance(a.x, a.y, a.z, b.x, b.y, b.z);
+}
+
+/* Snaps a facing to the nearest multiple of inc. */
+double snap_angle(double deg, double inc = 45.0) {
+	return wrap_angle(round(deg / inc, 0) * inc);
+}
+
+/* Spoken name of a facing, to sixteenths of the compass. Ported from
+ * string_utils.direction() in the python client. */
+string direction_name(double deg) {
+	int val = int((wrap_angle(deg) / 22.5) + 0.5);
+	return FH_DIRECTION_NAMES[val % 16];
+}
+
+/* Truncation towards zero, as used by the original server whenever it turns a
+ * float coordinate into a tile coordinate. Note that this is deliberately not
+ * floor(): the original game truncates, and map geometry depends on it. */
+int fh_trunc(double value) {
+	return int(value);
+}
+
+/* A number rounded for speech. Wrapping round() here means callers do not have
+ * to worry about a local named round shadowing the global function, which the
+ * match class does have. */
+string fh_number(double value, int places = 1) {
+	if (places <= 0) return "" + fh_trunc(round(value, 0));
+	return "" + round(value, places);
+}

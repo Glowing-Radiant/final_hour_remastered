@@ -1,0 +1,290 @@
+/* fh_weapons.nvgt - weapon data and firing.
+ *
+ * Ported from final-hour-server-public/libs/weapon.ts (which resolves damage)
+ * and final-hour-client-public/libs/weapons/weapon.py (which handles the feel:
+ * fire and dry fire sounds, reload locking, recoil). Offline the two halves are
+ * the same object.
+ *
+ * Weapon statistics are read from the same weapons/*.json files the original
+ * server ships, so balance changes made there carry over unmodified.
+ */
+
+#include "fh_math.nvgt"
+#include "fh_audio.nvgt"
+#include "fh_paths.nvgt"
+
+/* Measures how long a sound lasts, in milliseconds.
+ *
+ * One probe object is reused for every measurement and never closed by hand.
+ * Creating and destroying a sound per measurement - which is what the obvious
+ * version of this does, and what the client's own reload timing implies - loads
+ * and tears down half a dozen decoders in as many milliseconds while the audio
+ * thread is running, and that intermittently takes the process down with it.
+ * Results are cached, so each file is read at most once per session. */
+sound fh_length_probe;
+dictionary fh_length_cache;
+
+double fh_sound_length_ms(const string&in resolved_path, double fallback) {
+	if (resolved_path.is_empty()) return fallback;
+	double cached = 0;
+	if (fh_length_cache.get(resolved_path, cached)) return cached;
+	double result = fallback;
+	if (fh_length_probe.load(resolved_path)) {
+		double measured = double(fh_length_probe.length_in_ms);
+		if (measured > 0) result = measured;
+		fh_length_probe.stop();
+	}
+	fh_length_cache.set(resolved_path, result);
+	return result;
+}
+
+/* One weapon's numbers, as loaded from weapons/<name>.json. */
+class weapon_stats {
+	string name;
+	double max_reserve_ammo = 10;
+	double max_loaded_ammo = 10;
+	double damage = 10;
+	double range = 10;
+	double bullets_per_second = 2;
+	double recoil_chance = 0;
+	bool melee = false;
+	bool automatic = false;
+	/* Reload durations, taken from the length of the reload sounds so the two can
+	 * never fall out of step. Measured once, the first time this weapon is drawn.
+	 */
+	double reload_ms = 1500;
+	double speed_reload_ms = 1000;
+	private bool timings_known = false;
+	/* Upgraded numbers from the json's upgrade block, used by the pack a punch
+	 * machine. */
+	weapon_stats@ upgrade;
+
+	void measure_timings(sound_manager@ audio) {
+		if (timings_known) return;
+		timings_known = true;
+		if (@audio == null) return;
+		reload_ms = fh_sound_length_ms(audio.resolve(sounds_path + "/reload"), 1500);
+		speed_reload_ms = fh_sound_length_ms(audio.resolve(sounds_path + "/speed_reload"), reload_ms * 0.65);
+	}
+
+	double get_fire_time() const property {
+		if (bullets_per_second <= 0) return 1000;
+		return 1000.0 / bullets_per_second;
+	}
+
+	string get_sounds_path() const property {
+		return "weapons/" + name;
+	}
+}
+
+/* Loads and caches the weapon definitions. */
+class weapon_library {
+	private dictionary stats;
+	string[] names;
+
+	/* Reads every weapon definition, and measures every reload sound while doing
+	 * it. The measuring has to happen here, at startup, rather than the first time
+	 * a weapon is drawn: reading half a dozen sound files takes long enough that
+	 * doing it mid match, with the map's ambience and a field of zombies already
+	 * mixing, intermittently takes the process down. At startup nothing is
+	 * playing yet and it is free. */
+	uint load_all(sound_manager@ audio = null) {
+		string directory = fh_asset("weapons");
+		if (!directory_exists(directory)) return 0;
+		string[]@ files = find_files(directory + "/*.json");
+		for (uint i = 0; i < files.length(); i++) {
+			string entry = files[i];
+			string name = entry.substr(0, entry.length() - 5);
+			weapon_stats@ s = read(directory + "/" + entry, name);
+			if (@s == null) continue;
+			stats.set(name.lower(), @s);
+			names.insert_last(name);
+		}
+		if (@audio != null) {
+			for (uint i = 0; i < names.length(); i++) {
+				weapon_stats@ s = get(names[i]);
+				if (@s == null) continue;
+				s.measure_timings(audio);
+				if (@s.upgrade != null) s.upgrade.measure_timings(audio);
+			}
+		}
+		return names.length();
+	}
+
+	private weapon_stats@ read(const string&in path, const string&in name) {
+		string text = file_get_contents(path);
+		if (text.is_empty()) return null;
+		var@ parsed = parse_json(text);
+		json_object@ obj = cast<json_object>(parsed);
+		if (@obj == null) return null;
+		weapon_stats@ s = from_json(obj, name);
+		json_object@ up = obj.get_object("upgrade");
+		if (@up != null) {
+			@s.upgrade = from_json(up, name);
+			s.upgrade.name = name;
+		}
+		return s;
+	}
+
+	private weapon_stats@ from_json(json_object@ obj, const string&in name) {
+		weapon_stats s;
+		s.name = name;
+		s.max_reserve_ammo = number_field(obj, "max_reserve_ammo", 10);
+		s.max_loaded_ammo = number_field(obj, "max_loaded_ammo", 10);
+		s.damage = number_field(obj, "damage", 10);
+		s.range = number_field(obj, "range", 10);
+		s.bullets_per_second = number_field(obj, "bullets_per_second", 2);
+		s.recoil_chance = number_field(obj, "chants_of_recoil_per_shot", 0);
+		s.melee = bool_field(obj, "melee", false);
+		s.automatic = bool_field(obj, "fully_automatic", false);
+		return s;
+	}
+
+	private double number_field(json_object@ obj, const string&in key, double fallback) {
+		if (!obj.exists(key)) return fallback;
+		var@ v = obj.get(key);
+		if (@v == null) return fallback;
+		return double(v);
+	}
+
+	private bool bool_field(json_object@ obj, const string&in key, bool fallback) {
+		if (!obj.exists(key)) return fallback;
+		var@ v = obj.get(key);
+		if (@v == null) return fallback;
+		return bool(v);
+	}
+
+	bool exists(const string&in name) const {
+		return stats.exists(name.lower());
+	}
+
+	weapon_stats@ get(const string&in name) {
+		weapon_stats@ s = null;
+		stats.get(name.lower(), @s);
+		return s;
+	}
+
+	/* Human readable weapon name, for speech: "357 magnum revolver". */
+	string display_name(const string&in name) const {
+		return name.replace("_", " ");
+	}
+}
+
+/* A weapon in someone's hands. */
+class fh_weapon {
+	weapon_stats@ stats;
+	sound_manager@ audio;
+	string name;
+	bool melee = false;
+	bool automatic = false;
+	bool upgraded = false;
+	double shot_cost = 1;
+	double max_ammo = 10;
+	double max_reserved_ammo = 10;
+	double ammo = 10;
+	double reserved_ammo = 10;
+	double range = 10;
+	double damage = 10;
+	double fire_time = 500;
+	double reload_time = 1500;
+	double speed_reload_time = 1000;
+	double recoil_chance = 0;
+
+	timer fire_clock;
+	timer reload_clock;
+	/* Set while a reload is in progress so that firing is blocked for exactly as
+	 * long as the reload sound lasts. */
+	bool locked = false;
+	private timer lock_clock;
+	private double lock_time = 0;
+
+	string get_sounds_path() const property {
+		return @stats != null ? stats.sounds_path : "weapons/" + name;
+	}
+
+	string get_fire_path() const property { return sounds_path + "/fire"; }
+	string get_dry_path() const property { return sounds_path + "/dry"; }
+	string get_impact_path() const property { return sounds_path + "/impact"; }
+	string get_reload_path() const property { return sounds_path + "/reload"; }
+	string get_speed_reload_path() const property { return sounds_path + "/speed_reload"; }
+
+	void configure(weapon_stats@ s, sound_manager@ audio, bool upgraded = false) {
+		@this.stats = s;
+		@this.audio = audio;
+		this.upgraded = upgraded;
+		weapon_stats@ use = s;
+		if (upgraded and @s.upgrade != null) @use = s.upgrade;
+		name = s.name;
+		melee = use.melee;
+		automatic = use.automatic;
+		max_ammo = use.max_loaded_ammo;
+		max_reserved_ammo = use.max_reserve_ammo;
+		ammo = max_ammo;
+		reserved_ammo = max_reserved_ammo;
+		range = use.range;
+		damage = use.damage;
+		fire_time = use.fire_time;
+		recoil_chance = use.recoil_chance;
+		// Already measured at startup; this is a no-op unless a weapon definition
+		// somehow arrived later.
+		use.measure_timings(audio);
+		reload_time = use.reload_ms;
+		speed_reload_time = use.speed_reload_ms;
+	}
+
+	bool get_empty() const property {
+		return !melee and ammo <= 0;
+	}
+
+	bool get_out_of_ammo() const property {
+		return !melee and ammo <= 0 and reserved_ammo <= 0;
+	}
+
+	void lock_for(double ms) {
+		locked = true;
+		lock_time = ms;
+		lock_clock.restart();
+	}
+
+	void loop() {
+		if (locked and lock_clock.elapsed >= int64(lock_time)) locked = false;
+	}
+
+	/* True if the trigger may be pulled right now. double_tap halves the delay
+	 * between shots, matching the perk. */
+	bool can_fire(bool double_tap) const {
+		double delay = double_tap ? fire_time / 2 : fire_time;
+		return !locked and fire_clock.elapsed >= int64(delay);
+	}
+
+	void refill() {
+		ammo = max_ammo;
+		reserved_ammo = max_reserved_ammo;
+	}
+
+	/* Moves rounds from the reserve into the magazine. The original only allows
+	 * a reload once the magazine is completely empty. */
+	bool reload(bool speed_cola) {
+		if (melee or ammo > 0 or reserved_ammo <= 0) return false;
+		double time = speed_cola ? speed_reload_time : reload_time;
+		if (locked or reload_clock.elapsed < int64(time)) return false;
+		reload_clock.restart();
+		lock_for(time);
+		if (@audio != null) audio.play_direct(speed_cola ? speed_reload_path : reload_path, 100, CAT_SELF);
+		if (reserved_ammo >= max_ammo) {
+			ammo = max_ammo;
+			reserved_ammo -= max_ammo;
+		} else {
+			ammo += reserved_ammo;
+			reserved_ammo = 0;
+		}
+		return true;
+	}
+
+	/* Damage for a single hit. The server multiplies by a wide random factor,
+	 * which is what makes two shots with the same gun feel different. */
+	double roll_damage() const {
+		double factor = 0.5 + random_float() * 2.9;
+		return damage * factor;
+	}
+}

@@ -1,0 +1,91 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+	harbor.map - a dockyard survival map.
+
+	A single storey depot stands at the water's edge. Its south room takes
+	fire from windows on both the water side and the yard side; a door in the
+	middle wall opens the office, which holds the power switch and two perk
+	machines. Open water runs the length of the west side of the map, close
+	enough that a broken window on that wall means fighting with the drowning
+	risk of the original's pond right behind you rather than in a corner of
+	the yard.
+
+	Platforms paint over each other in document order: ground, then water,
+	then the depot, then the things inside it.
+-->
+<map bounds="-35 35 -35 35 -2 12">
+	<head>
+		<public/>
+		<rounds sounds="1"/>
+	</head>
+	<body>
+		<!-- The yard, and the sky above it. -->
+		<platform bounds="-35 35 -35 35 0 0" type="gravel"/>
+		<platform bounds="-35 35 -35 35 1 11" type="air"/>
+		<platform bounds="-35 -35 -35 35 0 11" type="wallbrick"/>
+		<platform bounds="35 35 -35 35 0 11" type="wallbrick"/>
+		<platform bounds="-35 35 -35 -35 0 11" type="wallbrick"/>
+		<platform bounds="-35 35 35 35 0 11" type="wallbrick"/>
+
+		<!-- Open water along the whole west side. -->
+		<platform bounds="-34 -14 -34 34 0 0" type="deep_water"/>
+		<platform bounds="-34 -14 -34 34 -1 -1" type="underwater"/>
+		<platform bounds="-14 -10 -34 34 0 0" type="sand"/>
+
+		<!-- The depot shell. -->
+		<platform bounds="-8 26 -18 18 0 0" type="concrete"/>
+		<platform bounds="-7 25 -17 17 1 8" type="air"/>
+		<platform bounds="-8 26 -18 18 9 9" type="wallmetal"/>
+		<platform bounds="-8 -8 -18 18 0 8" type="wallmetal"/>
+		<platform bounds="26 26 -18 18 0 8" type="wallmetal"/>
+		<platform bounds="-8 26 -18 -18 0 8" type="wallmetal"/>
+		<platform bounds="-8 26 18 18 0 8" type="wallmetal"/>
+
+		<!-- The wall between the south room and the office, and the door
+			through it. -->
+		<platform bounds="-8 26 0 0 0 8" type="wallmetal"/>
+		<door bounds="6 10 0 0 0 5" walltype="wallglass" tiletype="concrete" minpoints="800" activates="office"/>
+
+		<!-- Barricades. The water side windows put drowning right behind
+			whoever breaks in through them. -->
+		<window position="-8 -12 0" health="500"/>
+		<window position="-8 -4 0" health="500"/>
+		<window position="10 -18 0" health="500"/>
+		<window position="20 -18 0" health="500"/>
+
+		<!-- Where the zombies come from. The office spawn waits for the door. -->
+		<zombieSpawn bounds="-4 4 -14 -6 0 0"/>
+		<zombieSpawn bounds="14 20 -14 -6 0 0"/>
+		<zombieSpawn bounds="4 8 4 12 0 0" name="office" active="false"/>
+
+		<playerSpawn bounds="4 8 -14 -10 0 0"/>
+
+		<!-- Wall buys. -->
+		<wallbuy bounds="-7 -7 6 8 0 1" weapon_name="m1911" weapon_cost="500" ammo_cost="250"/>
+		<wallbuy bounds="25 25 -10 -8 0 1" weapon_name="mp7" weapon_cost="1000" ammo_cost="500"/>
+		<wallbuy bounds="0 4 17 17 0 1" weapon_name="ak47" weapon_cost="2500" ammo_cost="1000"/>
+
+		<!-- The power switch and the perk machines it feeds. -->
+		<powerSwitch position="16 14 0" cost="1000"/>
+		<perkMachine position="0 14 0" perk="quick_revive" price="1500" sound="perks/music/deadshot_daiquiri.ogg"/>
+		<perkMachine position="16 4 0" perk="juggernog" price="2500" sound="perks/music/whos_who.ogg" name="office"/>
+		<perkMachine position="-2 4 0" perk="speed_cola" price="3000" sound="perks/music/staminup.ogg" name="office"/>
+
+		<!-- Names for the places you can stand. -->
+		<zone bounds="-35 35 -35 35 -2 12">the yard</zone>
+		<zone bounds="-8 26 -18 -1 0 8">the depot's south room</zone>
+		<zone bounds="-8 26 1 18 0 8">the office</zone>
+		<zone bounds="-34 -14 -34 34 0 0">the dockside, at the water's edge</zone>
+		<zone bounds="-34 -14 -34 34 -2 -1">under the harbour water</zone>
+
+		<!-- Atmosphere. -->
+		<music bounds="-35 35 -35 35 -2 12" sound="2.ogg"/>
+		<soundSource bounds="-35 35 -35 35 0 11" sound="ambience/wind1.ogg" volume="16"/>
+		<soundSource bounds="-34 -10 -34 34 -1 4" sound="ambience/water1.ogg" volume="30"/>
+		<soundSource bounds="-8 26 -18 18 0 8" sound="ambience/room2.ogg" volume="12"/>
+		<soundSource bounds="-8 26 1 18 0 8" sound="ambience/hum_electric_light.ogg" volume="8"/>
+		<ambience bounds="-34 -14 -34 34 -2 -1" sound="ambience/water1.ogg" volume="55"/>
+		<reverb bounds="-8 26 -18 -1 0 8" decayTime="1.3" density="0.6" diffusion="0.5"/>
+		<reverb bounds="-8 26 1 18 0 8" decayTime="2.1" density="0.3" diffusion="0.8"/>
+	</body>
+</map>

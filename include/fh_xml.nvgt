@@ -1,0 +1,274 @@
+/* fh_xml.nvgt - a small, forgiving XML reader.
+ *
+ * NVGT ships a JSON parser but no XML parser, and Final Hour's maps are XML
+ * (see final-hour-docs/docs/xml_map_syntax.md). Rather than convert the maps to
+ * another format and lose compatibility with the existing map files and the
+ * map editing workflow, we parse the subset of XML that maps actually use:
+ * elements, attributes, text content, nesting, self closing tags, comments and
+ * processing instructions.
+ *
+ * It is deliberately forgiving. main.map in the original repository begins with
+ * a truncated, duplicated xml declaration, and maps written by hand tend to
+ * have similar rough edges; a parser that refuses to load them would be worse
+ * than useless.
+ */
+
+class xml_node {
+	string name;
+	dictionary attributes;
+	string text;
+	xml_node@[] children;
+
+	xml_node(const string&in name = "") {
+		this.name = name;
+	}
+
+	bool has(const string&in attribute) const {
+		return attributes.exists(attribute);
+	}
+
+	string attr(const string&in attribute, const string&in fallback = "") const {
+		if (!attributes.exists(attribute)) return fallback;
+		string value;
+		attributes.get(attribute, value);
+		return value;
+	}
+
+	double attr_number(const string&in attribute, double fallback = 0) const {
+		if (!attributes.exists(attribute)) return fallback;
+		return parse_double(attr(attribute));
+	}
+
+	bool attr_bool(const string&in attribute, bool fallback = false) const {
+		if (!attributes.exists(attribute)) return fallback;
+		string value = attr(attribute).lower();
+		return value == "true" or value == "1" or value == "yes" or value == "";
+	}
+
+	/* Space separated list of numbers, as used by bounds and position. */
+	double[]@ attr_numbers(const string&in attribute) const {
+		double[] result;
+		if (!attributes.exists(attribute)) return result;
+		string[]@ parts = attr(attribute).split(" ");
+		for (uint i = 0; i < parts.length(); i++) {
+			string part = parts[i].trim_whitespace();
+			if (part.is_empty()) continue;
+			result.insert_last(parse_double(part));
+		}
+		return result;
+	}
+
+	/* First direct child with the given tag name, or null. */
+	xml_node@ child(const string&in tag) {
+		for (uint i = 0; i < children.length(); i++) {
+			if (children[i].name == tag) return children[i];
+		}
+		return null;
+	}
+
+	xml_node@[]@ all_children(const string&in tag) {
+		xml_node@[] result;
+		for (uint i = 0; i < children.length(); i++) {
+			if (children[i].name == tag) result.insert_last(children[i]);
+		}
+		return result;
+	}
+}
+
+class xml_parser {
+	string error;
+
+	private string src;
+	private uint pos;
+
+	/* Parses a document and returns its root element, or null on failure, in
+	 * which case the error property explains why. */
+	xml_node@ parse(const string&in document) {
+		src = document;
+		pos = 0;
+		error = "";
+		xml_node@ root = null;
+		while (pos < src.length()) {
+			skip_junk();
+			if (pos >= src.length()) break;
+			if (src[pos] != "<") { pos++; continue; }
+			@root = parse_element();
+			if (@root != null) return root;
+			if (!error.is_empty()) return null;
+		}
+		if (error.is_empty()) error = "no root element found";
+		return null;
+	}
+
+	xml_node@ parse_file(const string&in path) {
+		file f;
+		if (!f.open(path, "rb")) {
+			error = "cannot open " + path;
+			return null;
+		}
+		string contents = f.read();
+		f.close();
+		return parse(contents);
+	}
+
+	/* Skips whitespace, comments, doctypes, cdata openers and processing
+	 * instructions, including malformed ones. */
+	private void skip_junk() {
+		while (pos < src.length()) {
+			string c = src[pos];
+			if (c == " " or c == "\t" or c == "\r" or c == "\n") { pos++; continue; }
+			if (c != "<" or pos + 1 >= src.length()) return;
+			string next = src[pos + 1];
+			if (next == "!") {
+				if (src.substr(pos, 4) == "<!--") {
+					int end = src.find("-->", pos + 4);
+					pos = end < 0 ? src.length() : uint(end + 3);
+				} else {
+					int end = src.find(">", pos);
+					pos = end < 0 ? src.length() : uint(end + 1);
+				}
+				continue;
+			}
+			if (next == "?") {
+				// A well formed processing instruction ends in "?>", but we also
+				// accept a bare ">" so that a truncated declaration such as the
+				// one at the top of main.map does not stop the parse.
+				int end = src.find("?>", pos);
+				int loose = src.find("<", pos + 1);
+				if (end >= 0 and (loose < 0 or end < loose)) {
+					pos = uint(end + 2);
+				} else if (loose >= 0) {
+					pos = uint(loose);
+				} else {
+					pos = src.length();
+				}
+				continue;
+			}
+			return;
+		}
+	}
+
+	/* Called with pos on the "<" of an opening tag. */
+	private xml_node@ parse_element() {
+		pos++; // consume <
+		string name = read_name();
+		if (name.is_empty()) {
+			error = "malformed tag at byte " + pos;
+			return null;
+		}
+		xml_node node(name.lower());
+		while (pos < src.length()) {
+			skip_spaces();
+			if (pos >= src.length()) break;
+			string c = src[pos];
+			if (c == "/") {
+				pos++;
+				if (pos < src.length() and src[pos] == ">") pos++;
+				return node; // self closing
+			}
+			if (c == ">") {
+				pos++;
+				if (!parse_children(node)) return null;
+				return node;
+			}
+			string attribute = read_name();
+			if (attribute.is_empty()) { pos++; continue; }
+			skip_spaces();
+			string value;
+			if (pos < src.length() and src[pos] == "=") {
+				pos++;
+				skip_spaces();
+				value = read_value();
+			}
+			node.attributes.set(attribute.lower(), value);
+		}
+		error = "unterminated tag " + name;
+		return null;
+	}
+
+	/* Reads text and child elements until the matching closing tag. */
+	private bool parse_children(xml_node@ node) {
+		string text;
+		while (pos < src.length()) {
+			if (src[pos] != "<") {
+				text += src[pos];
+				pos++;
+				continue;
+			}
+			if (pos + 1 < src.length() and src[pos + 1] == "/") {
+				int end = src.find(">", pos);
+				pos = end < 0 ? src.length() : uint(end + 1);
+				node.text = unescape(text).trim_whitespace();
+				return true;
+			}
+			if (pos + 1 < src.length() and (src[pos + 1] == "!" or src[pos + 1] == "?")) {
+				uint before = pos;
+				skip_junk();
+				if (pos == before) pos++;
+				continue;
+			}
+			xml_node@ child = parse_element();
+			if (@child == null) return false;
+			node.children.insert_last(child);
+		}
+		node.text = unescape(text).trim_whitespace();
+		return true; // tolerate a missing closing tag at end of document
+	}
+
+	private void skip_spaces() {
+		while (pos < src.length()) {
+			string c = src[pos];
+			if (c != " " and c != "\t" and c != "\r" and c != "\n") return;
+			pos++;
+		}
+	}
+
+	private string read_name() {
+		skip_spaces();
+		string result;
+		while (pos < src.length()) {
+			string c = src[pos];
+			if (c == " " or c == "\t" or c == "\r" or c == "\n" or c == "=" or c == ">" or c == "/" or c == "<") break;
+			result += c;
+			pos++;
+		}
+		return result;
+	}
+
+	private string read_value() {
+		if (pos >= src.length()) return "";
+		string quote = src[pos];
+		if (quote == "\"" or quote == "'") {
+			pos++;
+			string result;
+			while (pos < src.length() and src[pos] != quote) {
+				result += src[pos];
+				pos++;
+			}
+			if (pos < src.length()) pos++;
+			return unescape(result);
+		}
+		// Unquoted attribute value; not legal XML but cheap to accept.
+		string result;
+		while (pos < src.length()) {
+			string c = src[pos];
+			if (c == " " or c == "\t" or c == "\r" or c == "\n" or c == ">" or c == "/") break;
+			result += c;
+			pos++;
+		}
+		return unescape(result);
+	}
+
+	private string unescape(const string&in value) {
+		if (value.find("&") < 0) return value;
+		string result = value;
+		result = result.replace("&lt;", "<");
+		result = result.replace("&gt;", ">");
+		result = result.replace("&quot;", "\"");
+		result = result.replace("&apos;", "'");
+		result = result.replace("&#10;", "\n");
+		result = result.replace("&#13;", "\r");
+		result = result.replace("&amp;", "&");
+		return result;
+	}
+}

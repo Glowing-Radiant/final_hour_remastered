@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+	mission_research.map - a research mission.
+
+	A single tough zombie, the specimen, stands penned in the north west
+	corner of the yard from the start. Gunfire wears it down but never kills
+	it outright; once it is weak enough, walk up and press the interact key to
+	subdue it. From then on it follows you, the same way a freed survivor
+	does, and the mission completes once you have led it into the containment
+	pad in the south east corner. Normal zombies keep spawning throughout, so
+	weakening the specimen safely is the actual challenge.
+
+	The pen and the containment pad are both open sided rather than sealed, so
+	there is nothing to path around once the specimen is following you.
+-->
+<map bounds="-40 40 -40 40 -2 10">
+	<head>
+		<public/>
+		<rounds sounds="1"/>
+		<spawning max="5" interval="2000"/>
+		<mission type="research"/>
+	</head>
+	<body>
+		<!-- The yard, and the sky over it. -->
+		<platform bounds="-40 40 -40 40 0 0" type="gravel"/>
+		<platform bounds="-40 40 -40 40 1 9" type="air"/>
+		<platform bounds="-40 -40 -40 40 0 8" type="wallbrick"/>
+		<platform bounds="40 40 -40 40 0 8" type="wallbrick"/>
+		<platform bounds="-40 40 -40 -40 0 8" type="wallbrick"/>
+		<platform bounds="-40 40 40 40 0 8" type="wallbrick"/>
+
+		<!-- The specimen's pen, open on its south side. -->
+		<platform bounds="-18 -18 -18 -12 0 4" type="wallgate"/>
+		<platform bounds="-18 -12 -12 -12 0 4" type="wallgate"/>
+		<platform bounds="-12 -12 -18 -12 0 4" type="wallgate"/>
+		<missionZone position="-15 -15 0" name="specimen"/>
+
+		<!-- The containment pad, marked but unwalled: nothing to block the
+			specimen's own path in once it is following you. -->
+		<platform bounds="10 16 10 16 0 0" type="concrete"/>
+		<missionZone bounds="10 16 10 16 0 0" name="containment"/>
+
+		<!-- Ordinary zombies, kept clear of the pen and the pad. -->
+		<zombieSpawn bounds="-6 6 -6 6 0 0"/>
+		<zombieSpawn bounds="14 20 -20 -14 0 0"/>
+		<zombieSpawn bounds="-20 -14 14 20 0 0"/>
+
+		<playerSpawn bounds="-3 3 -30 -26 0 0"/>
+
+		<!-- Somewhere to spend points on the way in. -->
+		<wallbuy bounds="-6 -5 -32 -32 0 1" weapon_name="mp7" weapon_cost="500" ammo_cost="250"/>
+		<wallbuy bounds="5 6 -32 -32 0 1" weapon_name="dragunov_sniper" weapon_cost="2000" ammo_cost="900"/>
+		<platform bounds="-7 -4 -33 -31 0 2" type="wallboard"/>
+		<platform bounds="4 7 -33 -31 0 2" type="wallboard"/>
+
+		<!-- Names for the places you can stand. -->
+		<zone bounds="-40 40 -40 40 -2 10">the yard</zone>
+		<zone bounds="-18 -12 -18 -12 0 4">the pen</zone>
+		<zone bounds="10 16 10 16 0 0">the containment pad</zone>
+
+		<!-- Atmosphere. -->
+		<soundSource bounds="-40 40 -40 40 0 9" sound="ambience/wind1.ogg" volume="18"/>
+		<reverb bounds="-18 -12 -18 -12 0 4" decayTime="1.1" density="0.4" diffusion="0.4"/>
+	</body>
+</map>

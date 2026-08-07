@@ -1,0 +1,475 @@
+/* fh_zombie.nvgt - the things that want to eat you.
+ *
+ * Ported from final-hour-server-public/libs/objects/zomby.ts and hellhound.ts,
+ * including their timing constants, target scoring and pathfinding behaviour.
+ *
+ * The original walks a path produced by its own A* implementation, one step every
+ * movement_time milliseconds, retargeting every check_time. That A* is ported in
+ * fh_astar.nvgt rather than using NVGT's built in pathfinder, which has no way to
+ * mark a cell impassable.
+ */
+
+#include "fh_math.nvgt"
+#include "fh_map.nvgt"
+#include "fh_astar.nvgt"
+#include "fh_entity.nvgt"
+#include "fh_audio.nvgt"
+
+/* How long a zombie waits before asking for a route to the player again, after
+ * one has already come back empty. Sealed in behind a barricade it would
+ * otherwise spend the pathfinder's entire per frame allowance, every second,
+ * rediscovering that the player is still unreachable - and interrupting its own
+ * attack to do it. */
+const int64 PLAYER_UNREACHABLE_COOLDOWN = 6000;
+
+class fh_zombie : fh_entity {
+	double damage = 30;
+	double points_reward = 80;
+	double volume = 80;
+	double range = 1;
+	string sound_path = "entities/zomby";
+	/* Chance in a hundred that this one drops a powerup when it is destroyed. */
+	double powerup_chance = 2;
+	/* How long after death before the body is removed, so the death cry has
+	 * time to finish. */
+	double destroy_time = 1000;
+	bool removed = false;
+
+	double movement_time = 300;
+	double attack_time = 1500;
+	double check_time = 13000;
+	double idle_time = 30000;
+
+	timer movement_timer;
+	timer attack_timer;
+	timer check_timer;
+	timer idle_timer;
+	timer cry_timer;
+	timer death_timer;
+	/* Set when a route to the player comes back empty, and timed from that
+	 * moment; see PLAYER_UNREACHABLE_COOLDOWN. A bare timer will not do here,
+	 * because a fresh one is already running. */
+	private bool player_unreachable = false;
+	private timer player_unreachable_clock;
+	private double next_cry = 8000;
+	private bool first = true;
+
+	/* Current path and how far along it we are. */
+	private vector[] path;
+	private uint path_step = 0;
+	/* What we are heading for: either the player or a window. */
+	private fh_player@ target_player;
+	private map_window@ target_window;
+
+	fh_game@ game;
+
+	/* A research mission's target. New to this port - a specimen never dies to
+	 * gunfire (take_damage floors its hp at specimen_capture_threshold instead
+	 * of calling death()); once weakened it can be captured, at which point it
+	 * stops fighting and follows the player like fh_survivor, using its own
+	 * pathfinder rather than fh_game's shared, zombie-only path queue. */
+	bool is_specimen = false;
+	bool captured = false;
+	double specimen_capture_threshold = 20;
+	private fh_astar capture_finder;
+	private timer capture_repath_timer;
+	private double capture_repath_interval = 1800;
+
+	fh_zombie() {
+		category = CAT_ZOMBIES;
+		max_hp = 150;
+		hp = 150;
+	}
+
+	void setup(double x, double y, double z, double hp, double damage) {
+		this.x = x;
+		this.y = y;
+		this.z = z;
+		this.hp = hp;
+		max_hp = hp;
+		this.damage = random(int(damage) - 3, int(damage) + 3);
+		points_reward = random(50, 110);
+		movement_time = random(260, 360);
+		attack_time = random(950, 2500);
+		next_cry = random(5639, 23000);
+		cry();
+	}
+
+	void cry() {
+		play_sound(sound_path + "/amb/", false, volume);
+	}
+
+	bool get_has_target() const property {
+		return @target_player != null or @target_window != null;
+	}
+
+	void clear_target() {
+		@target_player = null;
+		@target_window = null;
+		path.resize(0);
+		path_step = 0;
+	}
+
+	/* Chooses something to walk towards and asks the match for a path to it.
+	 *
+	 * Players are preferred, then whatever is close and weak; see
+	 * sort_targets_for_ai in zomby.ts. The two best candidates are remembered so
+	 * that if the first turns out to be unreachable - which is the normal state
+	 * of affairs while the barricades are still up - the second can be tried
+	 * without scoring everything again.
+	 */
+	void find_target() {
+		if (@game == null or @map == null) return;
+		if (awaiting_path) return;
+		fh_player@ player = game.player;
+		map_window@ best_window = null;
+		double best_window_score = 0;
+		for (uint i = 0; i < map.objects.length(); i++) {
+			map_window@ w = cast<map_window>(map.objects[i]);
+			if (@w == null or w.open) continue;
+			vector c = w.area.centre;
+			if (abs(c.x - x) > 20 or abs(c.y - y) > 20) continue;
+			double score = target_score(c.x, c.y, c.z, w.hp, false);
+			if (@best_window == null or score > best_window_score) {
+				@best_window = w;
+				best_window_score = score;
+			}
+		}
+		double player_score = -1;
+		if (@player != null and !player.dead) player_score = target_score(player.x, player.y, player.z, player.hp, true);
+		bool player_first = player_score >= best_window_score and @player != null and !player.dead;
+		// Searching for a route to a player behind a wall that has not been broken
+		// yet costs the pathfinder its full node allowance and finds nothing. Once
+		// that has happened, stop asking for a while and get on with the barricade;
+		// something will have changed by the time the cooldown is up.
+		if (player_first and @best_window != null and player_unreachable and player_unreachable_clock.elapsed < PLAYER_UNREACHABLE_COOLDOWN) player_first = false;
+		@candidate_player = null;
+		@candidate_window = null;
+		// Something already within swinging distance needs no route to it. This
+		// also keeps a zombie that has arrived at a barricade holding onto it as a
+		// target, instead of asking for a path to the cell it is already standing
+		// on and concluding that its target is unreachable.
+		if (@player != null and !player.dead and within_reach_of(player.x, player.y, player.z)) {
+			clear_target();
+			@target_player = player;
+			idle_timer.restart();
+			return;
+		}
+		if (@best_window != null and within_reach_of(best_window.area.minx, best_window.area.miny, best_window.area.minz)) {
+			clear_target();
+			@target_window = best_window;
+			idle_timer.restart();
+			return;
+		}
+		if (player_first) {
+			@candidate_player = player;
+			@candidate_window = best_window;
+			request_path_to_player();
+		} else if (@best_window != null) {
+			@candidate_window = best_window;
+			if (@player != null and !player.dead) @candidate_player = player;
+			request_path_to_window();
+		} else if (@player != null and !player.dead) {
+			@candidate_player = player;
+			request_path_to_player();
+		}
+	}
+
+	bool within_reach_of(double tx, double ty, double tz) const {
+		return abs(tx - x) <= range and abs(ty - y) <= range and fh_trunc(tz) == fh_trunc(z);
+	}
+
+	private double target_score(double tx, double ty, double tz, double thp, bool is_player) const {
+		double distance = get_3d_distance(x, y, z, tx, ty, tz);
+		double distance_score = 1.0 / (distance + 1);
+		double health_score = 1.0 / (thp + 1);
+		double type_score = is_player ? 1.0 : 0.0;
+		return 0.3 * distance_score + 0.3 * health_score + 0.15 * type_score;
+	}
+
+	/* What the outstanding path request is for, so the answer can be applied to
+	 * the right thing when it arrives. */
+	private bool awaiting_path = false;
+	private bool awaiting_is_player = false;
+	private fh_player@ candidate_player;
+	private map_window@ candidate_window;
+
+	private void request_path_to_player() {
+		if (@candidate_player == null) return;
+		awaiting_is_player = true;
+		awaiting_path = game.request_path(this, candidate_player.x, candidate_player.y, candidate_player.z);
+	}
+
+	private void request_path_to_window() {
+		if (@candidate_window == null) return;
+		vector c = candidate_window.area.centre;
+		awaiting_is_player = false;
+		awaiting_path = game.request_path(this, c.x, c.y, c.z);
+	}
+
+	/* Called by the match when a requested path is ready, or has been given up
+	 * on. */
+	void on_path_result(bool found, vector[]@ found_path) {
+		awaiting_path = false;
+		if (found and @found_path != null and found_path.length() > 0) {
+			clear_target();
+			if (awaiting_is_player) {
+				player_unreachable = false;
+				@target_player = candidate_player;
+			}
+			else @target_window = candidate_window;
+			path = found_path;
+			path_step = 0;
+			idle_timer.restart();
+			return;
+		}
+		// Unreachable. If we were heading for the player, the barricades are
+		// probably still up, so try the window we noted instead.
+		if (awaiting_is_player) {
+			player_unreachable = true;
+			player_unreachable_clock.restart();
+		}
+		if (awaiting_is_player and @candidate_window != null) {
+			@candidate_player = null;
+			request_path_to_window();
+			return;
+		}
+		if (!awaiting_is_player and @candidate_player != null) {
+			@candidate_window = null;
+			request_path_to_player();
+			return;
+		}
+		clear_target();
+	}
+
+	bool get_waiting_for_path() const property {
+		return awaiting_path;
+	}
+
+	bool get_at_path_end() const property {
+		return path_step >= path.length();
+	}
+
+	/* Swings at whatever is within reach. Returns true if something was hit. */
+	bool attack() {
+		if (dead or @game == null) return false;
+		fh_player@ player = game.player;
+		if (@player != null and !player.dead and !player.weapons_locked) {
+			if (abs(player.x - x) <= range and abs(player.y - y) <= range and fh_trunc(player.z) == fh_trunc(z)) {
+				play_sound(sound_path + "/attack", false, volume);
+				if (@audio != null) audio.play_direct(sound_path + "/hit_player", 100, CAT_SELF);
+				player.take_damage(damage, this);
+				idle_timer.restart();
+				return true;
+			}
+		}
+		if (@map != null) {
+			for (uint i = 0; i < map.objects.length(); i++) {
+				map_window@ w = cast<map_window>(map.objects[i]);
+				if (@w == null or w.open or w.being_hit) continue;
+				vector c = w.area.centre;
+				if (abs(c.x - x) > range or abs(c.y - y) > range or fh_trunc(c.z) != fh_trunc(z)) continue;
+				play_sound(sound_path + "/attack", false, volume);
+				w.on_hit(damage);
+				idle_timer.restart();
+				return true;
+			}
+		}
+		return false;
+	}
+
+	void take_damage(double amount, fh_entity@ source = null) {
+		if (dead) return;
+		if (@game != null and game.instakill) amount = hp;
+		play_sound(current_impact_path(), false, 60);
+		hp -= amount;
+		// A specimen is meant to be brought in alive: it never reaches death()
+		// from gunfire, just bottoms out at the capture threshold and waits for
+		// a research mission's on_interact to call capture() on it.
+		if (is_specimen and !captured) {
+			if (hp < specimen_capture_threshold) hp = specimen_capture_threshold;
+			return;
+		}
+		if (hp <= 0) {
+			hp = 0;
+			death(source);
+		}
+	}
+
+	/* Called by a research mission once this specimen's hp is down to the
+	 * threshold and the player is close enough. It stops fighting and instead
+	 * follows the player, like fh_survivor, toward wherever the mission's
+	 * containment zone is - using its own pathfinder rather than fh_game's
+	 * shared, zombie-only path queue, since it no longer needs that queue's
+	 * target-seeking behaviour. */
+	void capture() {
+		if (!is_specimen or captured) return;
+		captured = true;
+		clear_target();
+		capture_finder.configure(map);
+		path.resize(0);
+		path_step = 0;
+		capture_repath_timer.restart();
+		if (@audio != null) audio.play_direct("items/give.ogg", 80, CAT_UI);
+	}
+
+	private string current_impact_path() {
+		if (@game == null or @game.player == null) return "";
+		fh_weapon@ w = game.player.active_weapon;
+		if (@w == null) return "";
+		return w.impact_path;
+	}
+
+	void death(fh_entity@ source) {
+		if (dead) return;
+		dead = true;
+		death_timer.restart();
+		clear_target();
+		// Played unbound so the cry is not cut off when the body is removed.
+		if (@audio != null) audio.play_unbound(sound_path + "/death/", x, y, z, volume, CAT_ZOMBIES);
+		if (@game != null) game.on_zombie_killed(this, source);
+	}
+
+	void loop() {
+		if (dead) {
+			if (!removed and death_timer.elapsed >= int64(destroy_time)) removed = true;
+			return;
+		}
+		if (captured) {
+			advance_captured();
+			return;
+		}
+		if (first) {
+			first = false;
+			find_target();
+			return;
+		}
+		if (cry_timer.elapsed >= int64(next_cry)) {
+			cry_timer.restart();
+			next_cry = random(5639, 23000);
+			cry();
+		}
+		if (has_target and attack_timer.elapsed >= int64(attack_time)) {
+			attack_timer.restart();
+			if (attack()) return;
+		}
+		// A zombie that has lost its way for half a minute goes back to a spawn
+		// and starts again, rather than standing in a corner forever.
+		if (idle_timer.elapsed >= int64(idle_time) and (!has_target or at_path_end)) {
+			idle_timer.restart();
+			if (@map != null) {
+				map_spawn@ spawn = map.get_zombie_spawn(z, false);
+				if (@spawn != null) {
+					vector p = spawn.area.random_point();
+					move(fh_trunc(p.x), fh_trunc(p.y), fh_trunc(p.z), false);
+				}
+			}
+			clear_target();
+			find_target();
+			return;
+		}
+		bool target_lost = (@target_player != null and target_player.dead)
+			or (@target_window != null and target_window.open);
+		// A zombie already within swinging distance of a live target is busy, and
+		// must not go looking for a new one: re-targeting from on top of a barricade
+		// throws away the pathfinder's whole allowance every time and interrupts the
+		// attack for nothing.
+		bool engaged = (@target_window != null and !target_window.open and within_reach_of(target_window.area.minx, target_window.area.miny, target_window.area.minz))
+			or (@target_player != null and !target_player.dead and within_reach_of(target_player.x, target_player.y, target_player.z));
+		// A zombie that has arrived and has nothing left to do looks again sooner
+		// than the full check interval, otherwise it stands still for thirteen
+		// seconds after breaking through a window.
+		bool stranded = !awaiting_path and !engaged and (!has_target or at_path_end);
+		if (target_lost or (stranded and check_timer.elapsed >= int64(has_target ? 1200 : check_time))) {
+			check_timer.restart();
+			find_target();
+			return;
+		}
+		if (has_target and !at_path_end) advance_along_path();
+	}
+
+	/* Consumes one step of path, if it is time to. Shared by the normal
+	 * target-seeking walk above and by advance_captured() below, which feeds
+	 * path from a different source. */
+	private void advance_along_path() {
+		if (path_step >= path.length() or movement_timer.elapsed < int64(movement_time)) return;
+		movement_timer.restart();
+		vector step = path[path_step];
+		path_step++;
+		hfacing = calculate_angle(x, y, step.x, step.y);
+		move(step.x, step.y, step.z, true, "walk");
+	}
+
+	/* A captured specimen's loop: no targets, no attacking, just an escort
+	 * walk toward wherever the player currently is, one short A* search at a
+	 * time - cheap enough to run uncoupled from fh_game's shared, per-frame
+	 * budgeted queue, the same reasoning fh_survivor uses. */
+	private void advance_captured() {
+		if (@game == null or @game.player == null) return;
+		fh_player@ target = game.player;
+		if (path_step >= path.length() and capture_repath_timer.elapsed >= int64(capture_repath_interval)) {
+			capture_repath_timer.restart();
+			int sx = fh_trunc(x), sy = fh_trunc(y), sz = fh_trunc(z);
+			int gx = fh_trunc(target.x), gy = fh_trunc(target.y), gz = fh_trunc(target.z);
+			bool same_cell = sx == gx and sy == gy and sz == gz;
+			bool adjacent = abs(sx - gx) <= 1 and abs(sy - gy) <= 1 and sz == gz;
+			if (!same_cell and !adjacent) {
+				path = capture_finder.find_now(sx, sy, sz, gx, gy, gz);
+				path_step = 0;
+			}
+		}
+		advance_along_path();
+	}
+}
+
+/* Hellhounds get their own round. They reach further, hit far harder, and blow
+ * up a few seconds after they die. */
+class fh_hellhound : fh_zombie {
+	double explode_range = 7;
+	double explode_damage = 85;
+	bool exploded = false;
+	private timer explode_timer;
+	private bool exploding = false;
+
+	fh_hellhound() {
+		sound_path = "entities/hellhound";
+		points_reward = 500;
+		volume = 100;
+		powerup_chance = 10;
+		destroy_time = 8000;
+		range = 3;
+	}
+
+	void setup(double x, double y, double z, double hp, double damage) {
+		fh_zombie::setup(x, y, z, hp, 85);
+		attack_time = 4000;
+		movement_time = 301;
+		points_reward = 500;
+		play_sound(sound_path + "/spawn.ogg", false, volume);
+	}
+
+	void death(fh_entity@ source) {
+		bool was_dead = dead;
+		fh_zombie::death(source);
+		if (!was_dead) {
+			exploding = true;
+			explode_timer.restart();
+		}
+	}
+
+	/* Killing one is not the end of it: run. */
+	void explode() {
+		if (exploded) return;
+		exploded = true;
+		if (@audio != null) audio.play_unbound(sound_path + "/explode.ogg", x, y, z, 100, CAT_ZOMBIES);
+		if (@game == null) return;
+		fh_player@ player = game.player;
+		if (@player == null or player.dead) return;
+		if (abs(player.x - x) <= explode_range and abs(player.y - y) <= explode_range) player.take_damage(explode_damage, this);
+	}
+
+	void loop() {
+		if (exploding and !exploded and explode_timer.elapsed >= 3300) explode();
+		fh_zombie::loop();
+	}
+}

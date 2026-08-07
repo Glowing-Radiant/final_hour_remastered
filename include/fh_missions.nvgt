@@ -1,0 +1,237 @@
+/* fh_missions.nvgt - objective modes layered on top of the zombies match.
+ *
+ * New to this port; there is no original-source equivalent. A mission does
+ * not replace fh_game's round/spawn/combat simulation - it rides alongside
+ * it, reading the same map, player and zombie list fh_game already exposes,
+ * and telling fh_game when the match has been won or lost by some means
+ * other than the player's health reaching zero. See fh_game.mission,
+ * fh_game::win() and the mission check in fh_game::loop()/interact().
+ *
+ * fh_game@ is referenced here by name only, the same way fh_zombie.nvgt
+ * already references it without including fh_game.nvgt: whatever top level
+ * script pulls both files into one build sees both classes regardless of
+ * include order, and fh_game.nvgt is the one that includes this file, not
+ * the other way round.
+ */
+
+#include "fh_math.nvgt"
+#include "fh_map.nvgt"
+#include "fh_entity.nvgt"
+#include "fh_zombie.nvgt"
+#include "fh_survivor.nvgt"
+
+/* Base class. configure() is called once, right after fh_game::start(), with
+ * the match already running; loop() is called every frame from fh_game as
+ * long as the match hasn't already ended some other way; on_interact() is
+ * offered the interact key before the normal map object lookup. */
+class fh_mission {
+	fh_game@ game;
+	bool complete = false;
+	bool failed = false;
+
+	void configure(fh_game@ g) {
+		@game = g;
+	}
+
+	void loop() {}
+
+	bool on_interact(fh_player@ user) {
+		return false;
+	}
+
+	/* One line for the mission-complete/game-over message. */
+	string summary() {
+		return "";
+	}
+}
+
+/* Free every caged survivor and get them to the extraction zone. */
+class fh_rescue_mission : fh_mission {
+	private fh_survivor@[] survivors;
+	private fh_bounds extraction;
+	private int rescued = 0;
+	private int required = 0;
+	private bool ready = false;
+
+	void configure(fh_game@ g) {
+		fh_mission::configure(g);
+		map_spawn@ ez = game.map.get_mission_zone("extraction");
+		if (@ez == null or game.map.survivor_spawns.length() == 0) {
+			failed = true;
+			return;
+		}
+		extraction = ez.area;
+		for (uint i = 0; i < game.map.survivor_spawns.length(); i++) {
+			map_spawn@ s = game.map.survivor_spawns[i];
+			fh_survivor sv;
+			sv.configure(game.map, game.audio, s.name);
+			vector p = s.area.centre;
+			sv.place(p.x, p.y, p.z);
+			survivors.insert_last(sv);
+		}
+		required = int(survivors.length());
+		ready = true;
+		game.message("Find and free " + required + (required == 1 ? " survivor" : " survivors") + ", then lead them to the extraction point.", "match", false);
+	}
+
+	bool on_interact(fh_player@ user) {
+		if (@user == null) return false;
+		for (uint i = 0; i < survivors.length(); i++) {
+			fh_survivor@ s = survivors[i];
+			if (!s.caged or s.distance_to(user.x, user.y, user.z) > 2) continue;
+			if (!s.free()) continue;
+			game.message(s.name + " is free. Lead them to the extraction point.");
+			return true;
+		}
+		return false;
+	}
+
+	void loop() {
+		if (!ready or complete or failed) return;
+		for (uint i = 0; i < survivors.length(); i++) {
+			fh_survivor@ s = survivors[i];
+			s.loop(game.player);
+			if (s.state != SURVIVOR_FOLLOWING or !extraction.contains(s.x, s.y, s.z)) continue;
+			s.extract();
+			rescued++;
+			game.message(s.name + " reached the extraction point. " + rescued + " of " + required + " rescued.", "match", true, "ui/notify1.ogg");
+		}
+		if (rescued >= required) {
+			complete = true;
+			game.message("Everyone is out.");
+		}
+	}
+
+	string summary() {
+		return "" + rescued + " of " + required + " survivors rescued.";
+	}
+}
+
+/* Hold a zone for a timer, once activated at its console, without a live
+ * zombie ever setting foot inside it. */
+class fh_lockdown_mission : fh_mission {
+	private fh_bounds zone;
+	private vector console_point;
+	private bool ready = false;
+	private bool activated = false;
+	private double duration = 90000;
+	private timer clock;
+
+	void configure(fh_game@ g) {
+		fh_mission::configure(g);
+		map_spawn@ z = game.map.get_mission_zone("lockdown");
+		map_spawn@ c = game.map.get_mission_zone("console");
+		if (@z == null or @c == null) {
+			failed = true;
+			return;
+		}
+		zone = z.area;
+		console_point = c.area.centre;
+		ready = true;
+		game.message("Reach the lockdown console and hold the zone for " + int(duration / 1000) + " seconds once it is engaged.", "match", false);
+	}
+
+	bool on_interact(fh_player@ user) {
+		if (!ready or activated or @user == null) return false;
+		if (get_3d_distance(user.x, user.y, user.z, console_point.x, console_point.y, console_point.z) > 2) return false;
+		activated = true;
+		clock.restart();
+		game.message("Lockdown engaged. Hold the zone.", "match", true, "ui/notify1.ogg");
+		return true;
+	}
+
+	void loop() {
+		if (!ready or !activated or complete or failed) return;
+		for (uint i = 0; i < game.zombies.length(); i++) {
+			fh_zombie@ z = game.zombies[i];
+			if (z.dead or !zone.contains(z.x, z.y, z.z)) continue;
+			failed = true;
+			game.message("The horde broke the lockdown.");
+			return;
+		}
+		if (clock.elapsed >= int64(duration)) {
+			complete = true;
+			game.message("The lockdown held.");
+		}
+	}
+
+	string summary() {
+		if (!activated) return "The lockdown was never engaged.";
+		int64 remaining = int64(duration) - clock.elapsed;
+		return remaining > 0 ? "The zone was breached with " + int(remaining / 1000) + " seconds left." : "The zone held for the full lockdown.";
+	}
+}
+
+/* Weaken a specimen zombie without killing it, subdue it once it is down to
+ * its capture threshold, then get it to the containment zone. */
+class fh_research_mission : fh_mission {
+	private fh_zombie@ specimen;
+	private fh_bounds containment;
+	private bool ready = false;
+
+	void configure(fh_game@ g) {
+		fh_mission::configure(g);
+		map_spawn@ pen = game.map.get_mission_zone("specimen");
+		map_spawn@ hold = game.map.get_mission_zone("containment");
+		if (@pen == null or @hold == null) {
+			failed = true;
+			return;
+		}
+		containment = hold.area;
+		vector p = pen.area.centre;
+		fh_zombie z;
+		z.configure(game.map, game.audio, "specimen");
+		z.setup(fh_trunc(p.x), fh_trunc(p.y), fh_trunc(p.z), 400, 20);
+		z.is_specimen = true;
+		game.add_zombie(z);
+		@specimen = z;
+		ready = true;
+		game.message("Weaken the specimen without killing it, then subdue and carry it to containment.", "match", false);
+	}
+
+	bool on_interact(fh_player@ user) {
+		if (!ready or @user == null or @specimen == null) return false;
+		if (specimen.dead or specimen.captured) return false;
+		if (specimen.hp > specimen.specimen_capture_threshold) return false;
+		if (specimen.distance_to(user.x, user.y, user.z) > 2) return false;
+		specimen.capture();
+		game.message("The specimen is subdued. Lead it to containment.");
+		return true;
+	}
+
+	void loop() {
+		if (!ready or complete or failed or @specimen == null) return;
+		if (specimen.dead) {
+			failed = true;
+			game.message("The specimen did not survive.");
+			return;
+		}
+		if (specimen.captured and containment.contains(specimen.x, specimen.y, specimen.z)) {
+			complete = true;
+			game.message("The specimen has reached containment.");
+		}
+	}
+
+	string summary() {
+		if (@specimen == null) return "";
+		if (specimen.dead) return "The specimen was killed rather than captured.";
+		return specimen.captured ? "The specimen was captured and contained." : "The specimen was never subdued.";
+	}
+}
+
+/* Builds the right mission for a map's <head><mission type=".."/></head>. */
+fh_mission@ make_mission(const string&in kind) {
+	if (kind == "rescue") {
+		fh_rescue_mission m;
+		return m;
+	}
+	if (kind == "lockdown") {
+		fh_lockdown_mission m;
+		return m;
+	}
+	if (kind == "research") {
+		fh_research_mission m;
+		return m;
+	}
+	return null;
+}

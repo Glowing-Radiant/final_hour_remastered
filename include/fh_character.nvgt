@@ -1,0 +1,171 @@
+/* fh_character.nvgt - who you are playing as, and what they say about it.
+ *
+ * Ported from final-hour-server-public/libs/character.ts, and from the call sites
+ * scattered through objects/player.ts, objects/zomby.ts and event_handeler.ts that
+ * decide when a character speaks.
+ *
+ * Final Hour has four characters, each with their own voice set under
+ * data/characters/. They are not cosmetic: a character telling you they are out of
+ * ammunition, or that they cannot afford something, is often how you find out,
+ * before you have thought to check.
+ *
+ * Two rules matter to how this feels.
+ *
+ * A character has one voice and can only use it for one thing at a time, so a new
+ * line stops whatever they were part way through saying. The original does this by
+ * playing every line on a channel it calls "vocal".
+ *
+ * And they do not chatter. One shared cooldown governs every category, so a kill
+ * line will not tread on the heels of an out-of-ammunition line. Callers can
+ * shorten it for things that must always be heard - dying, being revived - and
+ * lengthen it for things that should stay occasional.
+ */
+
+#include "fh_math.nvgt"
+#include "fh_audio.nvgt"
+
+const string CHARACTER_DEMPSEY = "dempsey";
+const string CHARACTER_NIKOLAI = "nikolai";
+const string CHARACTER_RICHTOFEN = "richtofen";
+const string CHARACTER_TAKEO = "takeo";
+
+const string[] FH_CHARACTER_IDS = { CHARACTER_DEMPSEY, CHARACTER_NIKOLAI, CHARACTER_RICHTOFEN, CHARACTER_TAKEO };
+
+/* The things a character has something to say about, matching the folders under
+ * data/characters/<name>/. */
+const string SAY_KILL = "kill";             // having just killed something
+const string SAY_DEATH = "death";           // going down
+const string SAY_REVIVE = "revive";         // getting back up
+const string SAY_AMMO_OUT = "ammo_out";     // the magazine just ran dry
+const string SAY_GET_WEAPON = "get_weapon"; // bought something
+const string SAY_NO_MONEY = "no_money";     // could not afford something
+/* The mystery box moving. There is no mystery box in this port - the documented
+ * map syntax has no element for one - so nothing fires this yet, but the voice
+ * lines are there for whenever one arrives. */
+const string SAY_BOX_MOVE = "box_move";
+
+/* How long a character stays quiet after speaking, unless the caller says
+ * otherwise. From character.ts, where play_sound defaults to 5000. */
+const int64 VOCAL_COOLDOWN = 5000;
+/* Dying and being revived always get said. The original passes 1 here, which is a
+ * one millisecond cooldown rather than none: two things happening in the same
+ * millisecond and the second line is silently dropped. Zero cannot lose that
+ * race. */
+const int64 VOCAL_ALWAYS = 0;
+/* Kill lines, which would otherwise be constant. */
+const int64 VOCAL_KILL_COOLDOWN = 2500;
+
+string character_display_name(const string&in id) {
+	if (id == CHARACTER_DEMPSEY) return "Tank Dempsey";
+	if (id == CHARACTER_NIKOLAI) return "Nikolai Belinski";
+	if (id == CHARACTER_RICHTOFEN) return "Doctor Edward Richtofen";
+	if (id == CHARACTER_TAKEO) return "Takeo Masaki";
+	return id;
+}
+
+/* A short description, for the options screen. */
+string character_description(const string&in id) {
+	if (id == CHARACTER_DEMPSEY) return "an American marine, loud and pleased about it";
+	if (id == CHARACTER_NIKOLAI) return "a Soviet soldier, morose and rarely sober";
+	if (id == CHARACTER_RICHTOFEN) return "a German doctor, delighted by all of this";
+	if (id == CHARACTER_TAKEO) return "an Imperial Japanese officer, formal to the last";
+	return "";
+}
+
+/* Picks one at random, which is what the original does: it shuffles the four names
+ * and deals one to each player as they join. */
+string random_character_id() {
+	return FH_CHARACTER_IDS[random(0, int(FH_CHARACTER_IDS.length()) - 1)];
+}
+
+bool is_character_id(const string&in id) {
+	for (uint i = 0; i < FH_CHARACTER_IDS.length(); i++) {
+		if (FH_CHARACTER_IDS[i] == id) return true;
+	}
+	return false;
+}
+
+class fh_character {
+	sound_manager@ audio;
+	string id;
+	string display_name;
+	string sound_path;
+
+	/* The local player's own character speaks from inside their head; anyone
+	 * else's speaks from where they are standing. Offline only the first case
+	 * arises, but keeping the distinction here means remote players will work
+	 * without touching this class. */
+	bool positional = false;
+	double x = 0, y = 0, z = 0;
+	double volume = 70;
+
+	private timer vocal_timer;
+	private fh_sound@ current_line;
+	/* A line waiting to be said, so that a kill can be acknowledged a beat after
+	 * it happened rather than on top of the zombie's death cry. */
+	private string pending;
+	private int64 pending_cooldown = VOCAL_COOLDOWN;
+	private timer pending_timer;
+	private int64 pending_delay = 0;
+	private bool has_pending = false;
+
+	void configure(sound_manager@ audio, const string&in character_id) {
+		@this.audio = audio;
+		id = is_character_id(character_id) ? character_id : random_character_id();
+		display_name = character_display_name(id);
+		sound_path = "characters/" + id;
+		// A fresh timer reads zero elapsed, which would leave a character unable to
+		// say anything for their first five seconds - and a match can easily hand
+		// out a kill inside that. Start the cooldown already spent.
+		vocal_timer.force(VOCAL_COOLDOWN);
+	}
+
+	/* Says something, if they have not spoken too recently. Returns true if a line
+	 * actually started, which is mostly useful for testing. */
+	bool say(const string&in category, int64 cooldown = VOCAL_COOLDOWN) {
+		if (@audio == null or sound_path.is_empty()) return false;
+		if (vocal_timer.elapsed < cooldown) return false;
+		vocal_timer.restart();
+		// One voice, one thing at a time.
+		silence();
+		if (positional) @current_line = audio.play_3d(sound_path + "/" + category, x, y, z, false, volume, CAT_PLAYERS);
+		else @current_line = audio.play_direct(sound_path + "/" + category, volume, CAT_SELF);
+		return @current_line != null;
+	}
+
+	/* Queues a line for a moment from now. Only one can be pending; a second
+	 * request replaces the first, which is the right behaviour when two zombies
+	 * die together. */
+	void say_after(int64 delay_ms, const string&in category, int64 cooldown = VOCAL_COOLDOWN) {
+		pending = category;
+		pending_cooldown = cooldown;
+		pending_delay = delay_ms;
+		pending_timer.restart();
+		has_pending = true;
+	}
+
+	/* Stops them mid sentence. */
+	void silence() {
+		if (@current_line == null) return;
+		current_line.destroy();
+		@current_line = null;
+	}
+
+	bool get_speaking() const property {
+		return @current_line != null and current_line.playing;
+	}
+
+	void set_position(double nx, double ny, double nz) {
+		x = nx;
+		y = ny;
+		z = nz;
+		if (@current_line != null and positional) current_line.set_position(x, y, z);
+	}
+
+	void loop() {
+		if (!has_pending) return;
+		if (pending_timer.elapsed < pending_delay) return;
+		has_pending = false;
+		say(pending, pending_cooldown);
+	}
+}

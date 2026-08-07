@@ -1,0 +1,156 @@
+/* fh_keys.nvgt - the key configuration.
+ *
+ * Ported from final-hour-client-public/libs/keyconfig.py. The original stores a
+ * json object mapping key names to action names, and NVGT's get_key_code accepts
+ * exactly the names that file already uses ("w", "left shift", "pagedown", "/"),
+ * so default_keyconfig.json is read unchanged and player customisations stay
+ * compatible in both directions.
+ */
+
+#include "fh_math.nvgt"
+#include "fh_paths.nvgt"
+
+/* The defaults ship with the game; the player's changes live with their other
+ * preferences, so a read only installation still works. */
+string keyconfig_default_path() {
+	return fh_asset("default_keyconfig.json");
+}
+
+string keyconfig_user_path() {
+	return fh_user_file("keyconfig.json");
+}
+
+class key_config {
+	/* action name -> key code */
+	private dictionary bindings;
+	/* action name -> key name, kept for display and for saving */
+	private dictionary key_names;
+	string[] actions;
+
+	bool load() {
+		bool ok = read(keyconfig_default_path());
+		// User bindings layer over the defaults so a partial file still works.
+		if (file_exists(keyconfig_user_path())) read(keyconfig_user_path());
+		return ok;
+	}
+
+	private bool read(const string&in path) {
+		string text = file_get_contents(path);
+		if (text.is_empty()) return false;
+		var@ parsed = parse_json(text);
+		json_object@ obj = cast<json_object>(parsed);
+		if (@obj == null) return false;
+		string[]@ keys = obj.get_keys();
+		for (uint i = 0; i < keys.length(); i++) {
+			string key_name = keys[i];
+			var@ value = obj.get(key_name);
+			if (@value == null) continue;
+			string action = string(value);
+			int code = get_key_code(key_name);
+			if (code <= 0) continue;
+			bind(action, code, key_name);
+		}
+		return true;
+	}
+
+	void bind(const string&in action, int code, const string&in key_name) {
+		if (!bindings.exists(action)) actions.insert_last(action);
+		bindings.set(action, int64(code));
+		key_names.set(action, key_name);
+	}
+
+	/* Rebinds an action to a key, taking the key away from whatever else had it
+	 * so that two actions never share one key. */
+	void rebind(const string&in action, int code) {
+		for (uint i = 0; i < actions.length(); i++) {
+			if (actions[i] == action) continue;
+			if (key_of(actions[i]) != code) continue;
+			bindings.set(actions[i], int64(0));
+			key_names.set(actions[i], "");
+		}
+		bind(action, code, get_key_name(code));
+	}
+
+	int key_of(const string&in action) const {
+		int64 code = 0;
+		if (!bindings.get(action, code)) return 0;
+		return int(code);
+	}
+
+	string key_name_of(const string&in action) const {
+		string name;
+		if (!key_names.get(action, name)) return "unbound";
+		if (name.is_empty()) return "unbound";
+		return name;
+	}
+
+	/* True on the frame the action's key goes down. */
+	bool pressed(const string&in action) const {
+		int code = key_of(action);
+		return code > 0 and key_pressed(code);
+	}
+
+	/* True for as long as the action's key is held. */
+	bool down(const string&in action) const {
+		int code = key_of(action);
+		return code > 0 and key_down(code);
+	}
+
+	bool released(const string&in action) const {
+		int code = key_of(action);
+		return code > 0 and key_released(code);
+	}
+
+	bool save() {
+		json_object obj;
+		for (uint i = 0; i < actions.length(); i++) {
+			string name = key_name_of(actions[i]);
+			if (name == "unbound") continue;
+			obj.set(name, actions[i]);
+		}
+		file f;
+		if (!f.open(keyconfig_user_path(), "wb")) return false;
+		f.write(obj.stringify(1, 1));
+		f.close();
+		return true;
+	}
+}
+
+/* Human readable action names for the key configuration menu. */
+string action_description(const string&in action) {
+	if (action == "move_forward") return "Walk forwards";
+	if (action == "move_backward") return "Walk backwards";
+	if (action == "move_left") return "Turn left";
+	if (action == "move_right") return "Turn right";
+	if (action == "strafe_left") return "Step left";
+	if (action == "strafe_right") return "Step right";
+	if (action == "move_up") return "Climb up";
+	if (action == "move_down") return "Climb down";
+	if (action == "run") return "Sprint";
+	if (action == "snap_modifier") return "Snap modifier";
+	if (action == "pitch_up") return "Aim up";
+	if (action == "pitch_down") return "Aim down";
+	if (action == "reset_pitch") return "Level your aim";
+	if (action == "reset_bank") return "Stand up straight";
+	if (action == "fire_weapon") return "Fire";
+	if (action == "reload_weapon") return "Reload";
+	if (action == "check_ammo") return "Check loaded ammo";
+	if (action == "check_reserves") return "Check ammo reserves";
+	if (action == "interact") return "Interact";
+	if (action == "open_inventory") return "Open inventory";
+	if (action == "check_health") return "Check health";
+	if (action == "check_stats") return "Check match statistics";
+	if (action == "player_radar") return "Radar";
+	if (action == "speak_location") return "Speak location";
+	if (action == "speak_zone") return "Speak zone";
+	if (action == "speak_fps") return "Speak frame rate";
+	if (action == "move_left_in_buffer") return "Previous message";
+	if (action == "move_right_in_buffer") return "Next message";
+	if (action == "cycle_buffer_left") return "Previous message buffer";
+	if (action == "cycle_buffer_right") return "Next message buffer";
+	if (action == "mute_current_buffer") return "Mute this buffer";
+	if (action == "export_buffers") return "Export messages to a file";
+	if (action == "open_main_menu") return "Open the menu";
+	if (action == "quit") return "Leave the match";
+	return action.replace("_", " ");
+}

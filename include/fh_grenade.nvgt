@@ -1,0 +1,158 @@
+/* fh_grenade.nvgt - frag grenades.
+ *
+ * Ported from final-hour-server-public/libs/items/grenade.ts and
+ * libs/objects/grenade.ts.
+ *
+ * Grenades are the one thing in Final Hour that will kill you as readily as it
+ * kills a zombie, and the timing is what makes them dangerous: selecting one from
+ * the inventory pulls the pin and starts a three second fuse, and it goes off
+ * whether or not you have thrown it. In flight it beeps so that everyone nearby
+ * can hear where it is going.
+ */
+
+#include "fh_math.nvgt"
+#include "fh_map.nvgt"
+#include "fh_audio.nvgt"
+#include "fh_entity.nvgt"
+
+const string GRENADE_SOUNDS = "weapons/Fraggrenade";
+
+class fh_grenade {
+	world_map@ map;
+	sound_manager@ audio;
+	fh_player@ owner;
+	fh_game@ game;
+
+	double x = 0, y = 0, z = 0;
+	double range = 15;
+	double radius = 5;
+	double damage = 20;
+	double fuse_time = 3000;
+	double movement_time = 53;
+	double angle = 0;
+	double pitch = 0;
+
+	bool thrown = false;
+	bool moving = false;
+	bool exploded = false;
+	bool finished = false;
+	int tiles_moved = 0;
+
+	private timer fuse_timer;
+	private timer movement_timer;
+	private fh_sound@ flight_loop;
+
+	void configure(world_map@ map, sound_manager@ audio, fh_player@ owner, fh_game@ game) {
+		@this.map = map;
+		@this.audio = audio;
+		@this.owner = owner;
+		@this.game = game;
+	}
+
+	/* Pulls the pin. From here the fuse burns whatever the player does. */
+	void arm() {
+		x = owner.x;
+		y = owner.y;
+		z = owner.z;
+		fuse_timer.restart();
+		if (@audio != null) audio.play_direct(GRENADE_SOUNDS + "/pin.ogg", 100, CAT_SELF);
+	}
+
+	void throw_it(double angle, double pitch) {
+		if (thrown or exploded) return;
+		thrown = true;
+		moving = true;
+		this.angle = angle;
+		this.pitch = pitch;
+		movement_timer.restart();
+		if (@audio == null) return;
+		audio.play_direct(GRENADE_SOUNDS + "/throw.ogg", 100, CAT_SELF);
+		@flight_loop = audio.play_3d(GRENADE_SOUNDS + "/loop.ogg", x, y, z, true, 100, CAT_WORLD);
+	}
+
+	void loop() {
+		if (finished) return;
+		if (!exploded and fuse_timer.elapsed >= int64(fuse_time)) {
+			explode();
+			return;
+		}
+		// An unthrown grenade stays in the hand, so it follows the player around.
+		if (!thrown) {
+			x = owner.x;
+			y = owner.y;
+			z = owner.z;
+			return;
+		}
+		if (!moving or movement_timer.elapsed < int64(movement_time)) return;
+		movement_timer.restart();
+		vector dest = fh_move(x, y, z, angle, pitch, 1);
+		bool blocked = tiles_moved >= int(range)
+			or @map == null
+			or !map.in_bounds(dest.x, dest.y, dest.z)
+			or map.is_wall(dest.x, dest.y, dest.z);
+		// Grenades catch on people and on zombies, which is exactly how you end up
+		// blowing yourself up in a doorway.
+		if (!blocked and @game != null and @game.zombie_at(dest.x, dest.y, dest.z) != null) blocked = true;
+		if (blocked) {
+			moving = false;
+			play_land_sound();
+			return;
+		}
+		tiles_moved++;
+		x = dest.x;
+		y = dest.y;
+		z = dest.z;
+		if (@flight_loop != null) flight_loop.set_position(x, y, z);
+	}
+
+	private void play_land_sound() {
+		if (@audio == null or @map == null) return;
+		string tile = map.get_tile_at(x, y, z);
+		if (tile == "wood") audio.play_unbound(GRENADE_SOUNDS + "/land/wood.ogg", x, y, z, 100, CAT_WORLD);
+		else if (tile == "metal") audio.play_unbound(GRENADE_SOUNDS + "/land/metal.ogg", x, y, z, 100, CAT_WORLD);
+		else if (is_water_tile(tile) or tile == "water") audio.play_unbound(GRENADE_SOUNDS + "/water.ogg", x, y, z, 100, CAT_WORLD);
+		else audio.play_unbound(GRENADE_SOUNDS + "/land/dirt.ogg", x, y, z, 100, CAT_WORLD);
+	}
+
+	/* Damage falls off with distance from the blast, and applies to the thrower
+	 * exactly as it does to anything else. */
+	void explode() {
+		if (exploded) return;
+		exploded = true;
+		moving = false;
+		if (@flight_loop != null) {
+			flight_loop.destroy();
+			@flight_loop = null;
+		}
+		if (@audio != null) {
+			audio.play_unbound(GRENADE_SOUNDS + "/explode/", x, y, z, 100, CAT_WORLD);
+			audio.play_unbound(GRENADE_SOUNDS + "/dist/", x, y, z, 50, CAT_WORLD);
+		}
+		if (@game != null) {
+			for (uint i = 0; i < game.zombies.length(); i++) {
+				fh_zombie@ zed = game.zombies[i];
+				if (zed.dead) continue;
+				double d = get_3d_distance(x, y, z, zed.x, zed.y, zed.z);
+				if (d > radius) continue;
+				if (d < 1) d = 1;
+				zed.take_damage(abs(damage / d), owner);
+			}
+		}
+		if (@owner != null and !owner.dead) {
+			double d = get_3d_distance(x, y, z, owner.x, owner.y, owner.z);
+			if (d <= radius) {
+				if (d < 1) d = 1;
+				owner.take_damage(abs(damage / d));
+			}
+		}
+		finished = true;
+	}
+
+	void destroy() {
+		if (@flight_loop != null) {
+			flight_loop.destroy();
+			@flight_loop = null;
+		}
+		finished = true;
+	}
+}

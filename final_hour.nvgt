@@ -1,0 +1,621 @@
+/* final_hour.nvgt - Final Hour, ported to NVGT.
+ *
+ * An audio first person shooter in the mould of Call of Duty Zombies. This is a
+ * port of the python client and typescript server found alongside this directory;
+ * the offline single player game is implemented here, with the simulation kept
+ * behind fh_game so that networked play can later stand in for it.
+ *
+ * Run with:  nvgt -I include final_hour.nvgt
+ * Build with: nvgt -c -I include final_hour.nvgt
+ *
+ * The asset pragmas below are what get the game's data into a compiled bundle.
+ * Without them the executable is built but ships with no sounds, no maps and no
+ * weapon definitions, and refuses to start. Directories are included
+ * recursively; a filename containing a dot has to be quoted or the pragma parser
+ * splits it at the dot.
+ */
+
+#pragma asset data
+#pragma asset maps
+#pragma asset weapons
+#pragma asset "default_keyconfig.json"
+#pragma document "README.md"
+
+#include "fh_math.nvgt"
+#include "fh_audio.nvgt"
+#include "fh_map.nvgt"
+#include "fh_map_loader.nvgt"
+#include "fh_objects.nvgt"
+#include "fh_weapons.nvgt"
+#include "fh_entity.nvgt"
+#include "fh_astar.nvgt"
+#include "fh_zombie.nvgt"
+#include "fh_survivor.nvgt"
+#include "fh_missions.nvgt"
+#include "fh_game.nvgt"
+#include "fh_camera.nvgt"
+#include "fh_buffer.nvgt"
+#include "fh_keys.nvgt"
+#include "fh_options.nvgt"
+#include "fh_gameplay.nvgt"
+#include "fh_paths.nvgt"
+#include "fh_selfcheck.nvgt"
+#include "speech.nvgt"
+#include "menu.nvgt"
+#include "form.nvgt"
+
+const string GAME_TITLE = "Final Hour";
+/* Map paths are stored and passed around relative to the install directory, so
+ * that a remembered choice survives the game being moved or reinstalled. */
+const string MAP_DIRECTORY = "maps";
+const string DEFAULT_MAP = "maps/offline.map";
+/* How many zombies the player must have killed across all normal offline
+ * matches before missions appear in the main menu. */
+const double MISSIONS_UNLOCK_KILLS = 100;
+
+sound_manager audio;
+weapon_library weapons;
+options_store options;
+key_config keys;
+buffer_set buffers;
+
+void main() {
+	show_window(GAME_TITLE);
+	options.load();
+	fh_timestamp_mode = int(options.get_number("timestamps", TIMESTAMP_RELATIVE));
+	if (!audio.init(options.get_bool("hrtf", true))) {
+		alert(GAME_TITLE, "Could not start the audio engine.");
+		return;
+	}
+	audio.stream_ambience = options.get_bool("stream_ambience", false);
+	apply_volumes();
+	if (weapons.load_all(audio) == 0) {
+		alert(GAME_TITLE, "No weapon definitions were found in the weapons folder.");
+		return;
+	}
+	if (!keys.load()) {
+		alert(GAME_TITLE, "Could not read " + keyconfig_default_path() + ".");
+		return;
+	}
+	buffers.add("match", "ui/notify1.ogg");
+	buffers.add("system", "ui/notify2.ogg");
+	// --check verifies the installation and exits, without opening a menu or
+	// saying anything. Useful for confirming a compiled bundle actually shipped
+	// its data, and for anyone diagnosing a broken copy.
+	if (wants_self_check()) {
+		fh_selfcheck checker;
+		checker.configure(audio, weapons, keys, buffers);
+		exit(checker.run() ? 0 : 1);
+		return;
+	}
+	main_menu();
+	options.save();
+}
+
+bool wants_self_check() {
+	for (uint i = 0; i < ARGS.length(); i++) {
+		string arg = ARGS[i].lower();
+		if (arg == "--check" or arg == "-check" or arg == "/check") return true;
+	}
+	return false;
+}
+
+void apply_volumes() {
+	audio.set_master_volume(options.get_number("volume_master", 100));
+	for (uint i = 0; i < FH_SOUND_CATEGORIES.length(); i++) {
+		string category = FH_SOUND_CATEGORIES[i];
+		audio.set_category_volume(category, options.get_number("volume_" + category, 100));
+	}
+}
+
+/* Gives a menu the game's own sounds, so every menu in the game agrees on what
+ * moving, choosing and backing out sound like. */
+void style_menu(menu@ m) {
+	m.sounds_prefix = "data/menu/";
+	m.click_sound = "move.ogg";
+	m.select_sound = "select.ogg";
+	m.open_sound = "open.ogg";
+	m.close_sound = "close.ogg";
+	m.edge_sound = "move.ogg";
+	m.wrap = false;
+	m.focus_first_item = true;
+}
+
+void main_menu() {
+	while (true) {
+		menu m;
+		style_menu(m);
+		m.intro_text = GAME_TITLE + " main menu";
+		m.add_item("Play offline", "play");
+		m.add_item("Choose a map", "maps");
+		m.add_item("Missions", "missions");
+		m.add_item("How to play", "help");
+		m.add_item("Options", "options");
+		m.add_item("Configure key bindings", "keys");
+		m.add_item("Exit", "exit");
+		m.run();
+		string choice = m.selected_item_id;
+		if (choice == "play") play_offline(options.get("last_map", DEFAULT_MAP));
+		else if (choice == "maps") map_menu();
+		else if (choice == "missions") missions_menu();
+		else if (choice == "help") help_menu();
+		else if (choice == "options") options_menu();
+		else if (choice == "keys") key_config_menu();
+		else return; // exit, or escape out of the menu
+	}
+}
+
+/* Lists the maps a match can be started on. A map has to declare itself public to
+ * appear here, and it has to have somewhere for zombies to come from; main.map,
+ * the original's lobby, has neither. */
+void map_menu() {
+	map_summary@[]@ maps = list_maps(fh_asset(MAP_DIRECTORY));
+	map_summary@[] playable;
+	for (uint i = 0; i < maps.length(); i++) {
+		// Mission maps are chosen from their own menu, not this one.
+		if (maps[i].is_public and maps[i].has_zombie_spawns and maps[i].mission_kind.is_empty()) playable.insert_last(maps[i]);
+	}
+	if (playable.length() == 0) {
+		speak("There are no playable maps in the " + MAP_DIRECTORY + " folder.");
+		return;
+	}
+	menu m;
+	style_menu(m);
+	m.intro_text = "Choose a map";
+	string current = options.get("last_map", DEFAULT_MAP);
+	for (uint i = 0; i < playable.length(); i++) {
+		// Store the choice relative to the install directory, not as the absolute
+		// path the loader was handed.
+		string relative = MAP_DIRECTORY + "/" + playable[i].name + ".map";
+		string label = map_display_name(playable[i].name);
+		if (relative == current) label += ", current";
+		m.add_item(label, relative);
+	}
+	m.add_item("Go back", "back");
+	m.run();
+	string chosen = m.selected_item_id;
+	if (chosen.is_empty() or chosen == "back") return;
+	options.set("last_map", chosen);
+	options.save();
+	play_offline(chosen);
+}
+
+/* Missions unlock after enough zombies have been killed in normal play; see
+ * MISSIONS_UNLOCK_KILLS and where lifetime_kills is credited in run_match(). */
+void missions_menu() {
+	double kills = options.get_number("lifetime_kills", 0);
+	if (kills < MISSIONS_UNLOCK_KILLS) {
+		speak("Missions unlock after " + int(MISSIONS_UNLOCK_KILLS) + " zombie kills in normal play. You have killed " + int(kills) + " so far.");
+		return;
+	}
+	map_summary@[]@ maps = list_maps(fh_asset(MAP_DIRECTORY));
+	map_summary@[] mission_maps;
+	for (uint i = 0; i < maps.length(); i++) {
+		if (maps[i].is_public and maps[i].has_zombie_spawns and !maps[i].mission_kind.is_empty()) mission_maps.insert_last(maps[i]);
+	}
+	if (mission_maps.length() == 0) {
+		speak("There are no missions in the " + MAP_DIRECTORY + " folder.");
+		return;
+	}
+	menu m;
+	style_menu(m);
+	m.intro_text = "Missions";
+	for (uint i = 0; i < mission_maps.length(); i++) {
+		string label = mission_display_name(mission_maps[i].name) + ", a " + mission_kind_label(mission_maps[i].mission_kind) + " mission";
+		m.add_item(label, MAP_DIRECTORY + "/" + mission_maps[i].name + ".map|" + mission_maps[i].mission_kind);
+	}
+	m.add_item("Go back", "back");
+	m.run();
+	string chosen = m.selected_item_id;
+	if (chosen.is_empty() or chosen == "back") return;
+	int split = chosen.find("|");
+	string path = chosen.substr(0, uint(split));
+	string kind = chosen.substr(uint(split + 1));
+	fh_mission@ mission = make_mission(kind);
+	if (@mission == null) {
+		speak("This mission's map does not say what kind of mission it is.");
+		return;
+	}
+	play_mission(path, mission);
+}
+
+string map_display_name(const string&in name) {
+	if (name == "offline") return "The compound, the standard offline map";
+	if (name == "sandbox") return "The field, an open map for watching the zombies";
+	if (name == "harbor") return "The harbor, a dockyard map with water throughout";
+	if (name == "outpost") return "The outpost, a two storey lookout tower";
+	return name.replace("_", " ");
+}
+
+string mission_kind_label(const string&in kind) {
+	if (kind == "rescue") return "rescue";
+	if (kind == "lockdown") return "lockdown";
+	if (kind == "research") return "research";
+	return kind;
+}
+
+string mission_display_name(const string&in name) {
+	if (name == "mission_rescue") return "Break in the walls, a rescue mission";
+	if (name == "mission_lockdown") return "The vault, a lockdown mission";
+	if (name == "mission_research") return "The pen, a research mission";
+	return name.replace("_", " ");
+}
+
+void help_menu() {
+	string[] pages = {
+		"Final Hour is an audio first person shooter. You hold out against endless rounds of zombies, spending the points you earn on weapons, doors and perks.",
+		"Movement. " + keys.key_name_of("move_forward") + " and " + keys.key_name_of("move_backward") + " walk forwards and backwards. " + keys.key_name_of("move_left") + " and " + keys.key_name_of("move_right") + " turn. " + keys.key_name_of("strafe_left") + " and " + keys.key_name_of("strafe_right") + " step sideways. Hold " + keys.key_name_of("run") + " to sprint, and hold " + keys.key_name_of("snap_modifier") + " with a movement key to snap by 45 degrees.",
+		"Climbing. " + keys.key_name_of("move_up") + " and " + keys.key_name_of("move_down") + " take stairs and ladders.",
+		"Fighting. " + keys.key_name_of("fire_weapon") + " fires, " + keys.key_name_of("reload_weapon") + " reloads, and the number keys 1 to 3 choose a weapon. " + keys.key_name_of("check_ammo") + " reads your magazine and " + keys.key_name_of("check_reserves") + " your reserves. " + keys.key_name_of("pitch_up") + " and " + keys.key_name_of("pitch_down") + " aim up and down for shooting from high ground.",
+		"Finding your way. " + keys.key_name_of("speak_location") + " reads your position, " + keys.key_name_of("speak_zone") + " names the area you are in, " + keys.key_name_of("player_radar") + " sweeps for nearby zombies, and F4 toggles the sonar, which warns you about walls, drops and open space.",
+		"Spending points. " + keys.key_name_of("interact") + " uses whatever you are standing next to: a wall buy for a weapon or ammunition, a door to open a new part of the map, the power switch, a perk machine, or a broken window to board it up again.",
+		"Staying alive. " + keys.key_name_of("check_health") + " reads your health and " + keys.key_name_of("check_stats") + " your score. Every third round may be a hell hound round; when you kill a hound, run, because they explode.",
+		"Messages. Everything you are told is filed away. " + keys.key_name_of("move_left_in_buffer") + " and " + keys.key_name_of("move_right_in_buffer") + " move through the current list, and " + keys.key_name_of("cycle_buffer_left") + " and " + keys.key_name_of("cycle_buffer_right") + " switch between lists."
+	};
+	menu m;
+	style_menu(m);
+	m.intro_text = "How to play. Choose a topic.";
+	for (uint i = 0; i < pages.length(); i++) m.add_item(page_title(pages[i]), "" + i);
+	m.add_item("Go back", "back");
+	while (true) {
+		m.automatic_intro = true;
+		m.run();
+		string id = m.selected_item_id;
+		if (id.is_empty() or id == "back") return;
+		int index = int(parse_int(id));
+		if (index < 0 or index >= int(pages.length())) return;
+		speak(pages[uint(index)]);
+		// Let the player listen before the menu speaks over them.
+		while (!key_pressed(KEY_ESCAPE) and !key_pressed(KEY_RETURN) and !key_pressed(KEY_SPACE)) wait(5);
+	}
+}
+
+/* First sentence of a help page, used as its menu entry. */
+string page_title(const string&in page) {
+	int stop = page.find(".");
+	if (stop <= 0) return page;
+	return page.substr(0, uint(stop));
+}
+
+void options_menu() {
+	while (true) {
+		menu m;
+		style_menu(m);
+		m.intro_text = "Options";
+		m.add_item("Head related transfer function: " + (options.get_bool("hrtf", true) ? "on" : "off"), "hrtf");
+		m.add_item("Sonar: " + (options.get_bool("sonar", false) ? "on" : "off"), "sonar");
+		m.add_item("Stream ambience from disc: " + (options.get_bool("stream_ambience", false) ? "on" : "off"), "stream");
+		m.add_item("Announce zones on entry: " + (options.get_bool("announce_zones", true) ? "on" : "off"), "zones");
+		m.add_item("Speak your heading after turning: " + (options.get_bool("speak_on_turn", true) ? "on" : "off"), "turn");
+		m.add_item("Message timestamps: " + timestamp_label(), "timestamps");
+		m.add_item("Character: " + character_label(), "character");
+		m.add_item("Volumes", "volumes");
+		m.add_item("Edit the location template", "template");
+		m.add_item("Go back", "back");
+		m.run();
+		string id = m.selected_item_id;
+		if (id.is_empty() or id == "back") {
+			options.save();
+			return;
+		}
+		if (id == "hrtf") {
+			bool on = !options.get_bool("hrtf", true);
+			options.set_bool("hrtf", on);
+			audio.set_hrtf(on);
+		} else if (id == "sonar") {
+			options.set_bool("sonar", !options.get_bool("sonar", false));
+		} else if (id == "stream") {
+			bool on = !options.get_bool("stream_ambience", false);
+			options.set_bool("stream_ambience", on);
+			audio.stream_ambience = on;
+		} else if (id == "zones") {
+			options.set_bool("announce_zones", !options.get_bool("announce_zones", true));
+		} else if (id == "turn") {
+			options.set_bool("speak_on_turn", !options.get_bool("speak_on_turn", true));
+		} else if (id == "timestamps") {
+			fh_timestamp_mode = (fh_timestamp_mode + 1) % 3;
+			options.set_number("timestamps", fh_timestamp_mode);
+		} else if (id == "character") {
+			character_menu();
+		} else if (id == "volumes") {
+			volume_menu();
+		} else if (id == "template") {
+			edit_location_template();
+		}
+		options.save();
+	}
+}
+
+string character_label() {
+	string chosen = options.get("character", "");
+	if (chosen.is_empty()) return "chosen at random each match";
+	return character_display_name(chosen);
+}
+
+/* Lets the player pick who they want to be, or leave it to chance. Choosing
+ * plays one of that character's lines, so you can hear who you are getting. */
+void character_menu() {
+	menu m;
+	style_menu(m);
+	m.intro_text = "Character";
+	m.add_item("Chosen at random each match", "");
+	for (uint i = 0; i < FH_CHARACTER_IDS.length(); i++) {
+		string id = FH_CHARACTER_IDS[i];
+		m.add_item(character_display_name(id) + ", " + character_description(id), id);
+	}
+	m.add_item("Go back", "__back");
+	m.run();
+	string chosen = m.selected_item_id;
+	if (chosen == "__back") return;
+	options.set("character", chosen);
+	options.save();
+	if (chosen.is_empty()) {
+		speak("A character will be chosen at random each match.");
+		return;
+	}
+	// Let them hear the voice they just picked.
+	audio.play_direct("characters/" + chosen + "/revive", 70, CAT_UI);
+	speak("You will play as " + character_display_name(chosen) + ".", false);
+}
+
+string timestamp_label() {
+	if (fh_timestamp_mode == TIMESTAMP_NONE) return "off";
+	if (fh_timestamp_mode == TIMESTAMP_ABSOLUTE) return "absolute";
+	return "relative";
+}
+
+/* The volume mixer.
+ *
+ * Master first, then one control per sound category. Master may be pushed past
+ * 100 percent to amplify, because the whole chain sits at unity and the sound set
+ * is quiet at that level; the categories are trims relative to it and stop at 100.
+ *
+ * Note the care taken to read each key exactly once per frame. NVGT's key_pressed
+ * reports a press and then clears it, so reading the same key twice in one frame
+ * gives true and then false. Written the obvious way -
+ * `if (key_pressed(RIGHT) or key_pressed(LEFT)) { ... key_pressed(RIGHT) ? up : down }`
+ * - the test inside the branch always came back false and every adjustment went
+ * downwards, whichever arrow you pressed. */
+void volume_menu() {
+	string[] keys_for = { "volume_master" };
+	string[] labels = { "Overall volume" };
+	double[] maximums = { MASTER_VOLUME_MAX };
+	string[] category_labels = { "Your own sounds", "Other players", "Zombies", "The world", "Ambience", "Music", "Interface" };
+	for (uint i = 0; i < FH_SOUND_CATEGORIES.length(); i++) {
+		keys_for.insert_last("volume_" + FH_SOUND_CATEGORIES[i]);
+		labels.insert_last(i < category_labels.length() ? category_labels[i] : FH_SOUND_CATEGORIES[i]);
+		maximums.insert_last(100);
+	}
+	int index = 0;
+	speak("Volumes. Up and down choose what to adjust, left and right change it by five, page up and page down by twenty, home and end for the maximum and minimum. Escape goes back.");
+	announce_volume(labels[0], keys_for[0], maximums[0]);
+	while (true) {
+		wait(5);
+		// Every key is read once, into a local. See the note above.
+		bool quit = key_pressed(KEY_ESCAPE);
+		bool next = key_pressed(KEY_DOWN);
+		bool previous = key_pressed(KEY_UP);
+		// Held arrows sweep, which matters when the range runs to two hundred.
+		bool up_a_little = key_pressed(KEY_RIGHT) or key_repeating(KEY_RIGHT);
+		bool down_a_little = key_pressed(KEY_LEFT) or key_repeating(KEY_LEFT);
+		bool up_a_lot = key_pressed(KEY_PAGEUP) or key_repeating(KEY_PAGEUP);
+		bool down_a_lot = key_pressed(KEY_PAGEDOWN) or key_repeating(KEY_PAGEDOWN);
+		bool to_maximum = key_pressed(KEY_HOME);
+		bool to_minimum = key_pressed(KEY_END);
+		if (quit) {
+			options.save();
+			return;
+		}
+		bool changed = false;
+		if (next) {
+			index = (index + 1) % int(keys_for.length());
+			changed = true;
+		} else if (previous) {
+			index = index == 0 ? int(keys_for.length()) - 1 : index - 1;
+			changed = true;
+		}
+		string key = keys_for[uint(index)];
+		double maximum = maximums[uint(index)];
+		double delta = 0;
+		if (up_a_little) delta = 5;
+		else if (down_a_little) delta = -5;
+		else if (up_a_lot) delta = 20;
+		else if (down_a_lot) delta = -20;
+		if (delta != 0 or to_maximum or to_minimum) {
+			double value = options.get_number(key, 100);
+			if (to_maximum) value = maximum;
+			else if (to_minimum) value = 0;
+			else value = clampd(value + delta, 0, maximum);
+			options.set_number(key, value);
+			apply_volume(key, value);
+			// Play the click through whatever is being adjusted, so the change is
+			// audible immediately on the thing it applies to.
+			string through = key == "volume_master" ? CAT_UI : key.substr(7);
+			audio.play_direct("menu/move.ogg", 100, through);
+			changed = true;
+		}
+		if (changed) announce_volume(labels[uint(index)], key, maximum);
+	}
+}
+
+void announce_volume(const string&in label, const string&in key, double maximum) {
+	double value = options.get_number(key, 100);
+	string extra = "";
+	if (value > 100) extra = ", amplified";
+	else if (value == 0) extra = ", silent";
+	else if (value == maximum) extra = ", maximum";
+	speak(label + ", " + int(value) + " percent" + extra + ".");
+}
+
+/* Applies one stored volume to the audio engine. */
+void apply_volume(const string&in key, double value) {
+	if (key == "volume_master") {
+		audio.set_master_volume(value);
+		return;
+	}
+	audio.set_category_volume(key.substr(7), value);
+}
+
+void edit_location_template() {
+	string current = options.get("location_template", DEFAULT_LOCATION_TEMPLATE);
+	string result = input_box("Location template",
+		"Enter the text spoken when you press your location key. Available variables, in braces: x, y, z, x_rounded, y_rounded, z_rounded, tile, direction, angle, pitch, lean, balanced.",
+		current);
+	if (result.is_empty()) return;
+	options.set("location_template", result);
+	options.save();
+	speak("Location template saved.");
+}
+
+void key_config_menu() {
+	while (true) {
+		menu m;
+		style_menu(m);
+		m.intro_text = "Key bindings. Choose an action, then press the key you want to use for it.";
+		for (uint i = 0; i < keys.actions.length(); i++) {
+			string action = keys.actions[i];
+			m.add_item(action_description(action) + ": " + keys.key_name_of(action), action);
+		}
+		m.add_item("Restore the defaults", "__defaults");
+		m.add_item("Go back", "__back");
+		m.run();
+		string id = m.selected_item_id;
+		if (id.is_empty() or id == "__back") {
+			keys.save();
+			return;
+		}
+		if (id == "__defaults") {
+			if (file_exists(keyconfig_user_path())) file_delete(keyconfig_user_path());
+			key_config fresh;
+			fresh.load();
+			keys = fresh;
+			speak("Defaults restored.");
+			continue;
+		}
+		capture_key_for(id);
+	}
+}
+
+/* Waits for a single keypress and binds it to an action. */
+void capture_key_for(const string&in action) {
+	speak("Press the key you want to use for " + action_description(action) + ", or escape to leave it as " + keys.key_name_of(action) + ".");
+	// Let go of the return key that got us here before we start listening.
+	while (key_down(KEY_RETURN)) wait(5);
+	while (true) {
+		wait(5);
+		if (key_pressed(KEY_ESCAPE)) return;
+		int[]@ pressed = keys_pressed();
+		if (pressed.length() == 0) continue;
+		int code = pressed[0];
+		keys.rebind(action, code);
+		keys.save();
+		speak(action_description(action) + " is now " + get_key_name(code) + ".");
+		return;
+	}
+}
+
+/* --- the game itself -------------------------------------------------- */
+
+void play_offline(const string&in map_path) {
+	run_match(map_path, null);
+}
+
+/* mission is null for an ordinary survival match; a mission map is loaded the
+ * same way and plays out the same round/spawn/combat simulation, it just also
+ * gets a vote on when the match ends. See fh_game.mission. */
+void play_mission(const string&in map_path, fh_mission@ mission) {
+	run_match(map_path, mission);
+}
+
+void run_match(const string&in map_path, fh_mission@ mission) {
+	map_loader loader;
+	world_map@ map = loader.load(map_path, audio);
+	if (@map == null) {
+		alert(GAME_TITLE, "Could not load " + map_path + ".\r\n" + loader.error);
+		return;
+	}
+	if (map.zombie_spawns.length() == 0) {
+		alert(GAME_TITLE, map_path + " has no zombie spawns, so there is nothing to fight there.");
+		return;
+	}
+	fh_player player;
+	player.configure(map, audio, "you");
+	fh_camera camera;
+	camera.configure(map, audio);
+	fh_game game;
+	game.configure(map, audio, weapons, player, buffers);
+	fh_gameplay gameplay;
+	gameplay.configure(game, camera, keys, options);
+	game.preferred_character = options.get("character", "");
+
+	// set_focus wires the player's move and turn notifications back to the
+	// camera, so this is all the coupling the two need.
+	camera.set_focus(player);
+	game.start();
+	if (@mission != null) {
+		mission.configure(game);
+		if (mission.failed) {
+			alert(GAME_TITLE, map_path + " is missing the markers this mission needs.");
+			camera.release();
+			audio.clear();
+			map.destroy_objects();
+			return;
+		}
+		@game.mission = mission;
+	}
+	camera.update(true);
+
+	while (true) {
+		wait(5);
+		if (keys.pressed("quit") or keys.pressed("open_main_menu")) {
+			if (pause_menu(game, gameplay)) break;
+		}
+		gameplay.loop();
+		if (game.over) {
+			// Let the game over sting finish before the menu talks over it.
+			uint64 waited = 0;
+			while (waited < 6000 and !key_pressed(KEY_RETURN) and !key_pressed(KEY_ESCAPE)) {
+				wait(50);
+				waited += 50;
+				audio.loop();
+			}
+			break;
+		}
+	}
+	// The only place a match's final kill count is ever read; credited
+	// regardless of mode, since missions are locked until a normal match
+	// first reaches the threshold anyway.
+	options.set_number("lifetime_kills", options.get_number("lifetime_kills", 0) + player.kills);
+	options.save();
+	camera.stop_map_sources();
+	camera.release();
+	audio.clear();
+	map.destroy_objects();
+	buffers.get("match").clear();
+}
+
+/* Returns true if the player wants to leave the match. */
+bool pause_menu(fh_game@ game, fh_gameplay@ gameplay) {
+	gameplay.suspended = true;
+	menu m;
+	style_menu(m);
+	m.intro_text = "Paused";
+	m.add_item("Resume", "resume");
+	m.add_item("Match statistics", "stats");
+	m.add_item("Options", "options");
+	m.add_item("Leave the match", "leave");
+	m.run();
+	string id = m.selected_item_id;
+	gameplay.suspended = false;
+	if (id == "stats") {
+		speak(game.describe_stats());
+		return false;
+	}
+	if (id == "options") {
+		options_menu();
+		apply_volumes();
+		gameplay.configure(game, gameplay.camera, keys, options);
+		return false;
+	}
+	return id == "leave";
+}

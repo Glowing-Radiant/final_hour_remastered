@@ -1,0 +1,143 @@
+/* Mission lockdown test: does a breach fail it, and does holding win it?
+ *
+ * Loads maps/mission_lockdown.map twice, fresh each time so the two phases
+ * cannot interfere with each other:
+ *
+ *   - phase one puts a zombie inside the engaged zone directly and checks the
+ *     mission notices within a single loop() call, without waiting on the
+ *     timer at all;
+ *   - phase two engages the lockdown and clears any zombie the round curve
+ *     spawns every frame, so the only thing being measured is whether the
+ *     timer itself completes the mission once it runs out with the zone
+ *     genuinely never breached.
+ *
+ * Phase two waits out the real timer, so this test takes about a minute and
+ * a half - long for this test suite, but the lockdown's duration is not
+ * exposed for a test to shorten.
+ */
+
+#include "fh_math.nvgt"
+#include "fh_audio.nvgt"
+#include "fh_map.nvgt"
+#include "fh_map_loader.nvgt"
+#include "fh_objects.nvgt"
+#include "fh_weapons.nvgt"
+#include "fh_entity.nvgt"
+#include "fh_astar.nvgt"
+#include "fh_zombie.nvgt"
+#include "fh_survivor.nvgt"
+#include "fh_missions.nvgt"
+#include "fh_game.nvgt"
+#include "fh_camera.nvgt"
+#include "fh_buffer.nvgt"
+
+sound_manager audio;
+weapon_library weapons;
+buffer_set buffers;
+int failures = 0;
+
+void check(const string&in what, bool ok) {
+	println((ok ? "  ok   " : "  FAIL ") + what);
+	if (!ok) failures++;
+}
+
+fh_game@ build_match(world_map@ map, fh_player@ player, fh_camera@ camera) {
+	fh_game game;
+	game.configure(map, audio, weapons, player, buffers);
+	camera.set_focus(player);
+	game.start();
+	player.max_hp = 1000000;
+	player.hp = 1000000;
+	return game;
+}
+
+void main() {
+	if (!directory_exists("data")) chdir("..");
+	show_window("Final Hour mission lockdown test");
+	audio.init(false);
+	audio.set_category_volume(CAT_MUSIC, 0);
+	audio.set_category_volume(CAT_AMBIENCE, 0);
+	weapons.load_all(audio);
+
+	println("--- phase one: a zombie inside the zone breaches it immediately ---");
+	{
+		map_loader loader;
+		world_map@ map = loader.load("maps/mission_lockdown.map", audio);
+		if (@map == null) {
+			println("MAP LOAD FAILED: " + loader.error);
+			return;
+		}
+		check("map declares itself a lockdown mission", map.mission_kind == "lockdown");
+		map_spawn@ zone = map.get_mission_zone("lockdown");
+		map_spawn@ console = map.get_mission_zone("console");
+		check("map declares a lockdown zone", @zone != null);
+		check("map declares a console", @console != null);
+		if (@zone == null or @console == null) return;
+
+		fh_player player;
+		player.configure(map, audio, "you");
+		fh_camera camera;
+		camera.configure(map, audio);
+		fh_game@ game = build_match(map, player, camera);
+
+		fh_lockdown_mission mission;
+		mission.configure(game);
+		check("mission configured against this map without failing", !mission.failed);
+		@game.mission = mission;
+
+		vector cp = console.area.centre;
+		player.move(cp.x, cp.y, cp.z, false);
+		game.interact();
+
+		vector zc = zone.area.centre;
+		fh_zombie intruder;
+		intruder.configure(map, audio, "intruder");
+		intruder.setup(fh_trunc(zc.x), fh_trunc(zc.y), fh_trunc(zc.z), 100, 10);
+		game.add_zombie(intruder);
+		mission.loop();
+		check("a zombie inside the zone breaches the lockdown", mission.failed);
+		println("  summary: " + mission.summary());
+	}
+
+	println("--- phase two: the zone holds for the full timer ---");
+	{
+		map_loader loader;
+		world_map@ map = loader.load("maps/mission_lockdown.map", audio);
+		if (@map == null) {
+			println("MAP LOAD FAILED: " + loader.error);
+			return;
+		}
+		map_spawn@ console = map.get_mission_zone("console");
+		if (@console == null) return;
+
+		fh_player player;
+		player.configure(map, audio, "you");
+		fh_camera camera;
+		camera.configure(map, audio);
+		fh_game@ game = build_match(map, player, camera);
+
+		fh_lockdown_mission mission;
+		mission.configure(game);
+		@game.mission = mission;
+
+		vector cp = console.area.centre;
+		player.move(cp.x, cp.y, cp.z, false);
+		game.interact();
+
+		uint64 started = ticks();
+		while (ticks() - started < 100000 and !mission.complete and !mission.failed) {
+			wait(5);
+			audio.loop();
+			player.loop();
+			game.loop();
+			// Isolate the timer: nothing the round curve spawns is allowed
+			// anywhere near the zone for this phase.
+			game.zombies.resize(0);
+		}
+		check("the lockdown completes once its timer runs out unbreached", mission.complete);
+		println("  summary: " + mission.summary());
+	}
+
+	if (failures == 0) println("ALL CHECKS PASSED");
+	else println("" + failures + " CHECK(S) FAILED");
+}

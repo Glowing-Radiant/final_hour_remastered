@@ -1,0 +1,107 @@
+/* fh_survivor.nvgt - a rescue mission's caged, then following, NPC.
+ *
+ * New to this port; there is no original-source equivalent. Modelled on
+ * fh_entity/fh_zombie's shape (position, move(), a small state machine) but
+ * deliberately simple: a survivor cannot be hurt, and paths itself with its
+ * own private fh_astar rather than sharing fh_game's frame-metered
+ * pathfinding queue, so this file touches nothing about how zombies path.
+ */
+
+#include "fh_math.nvgt"
+#include "fh_map.nvgt"
+#include "fh_entity.nvgt"
+#include "fh_astar.nvgt"
+#include "fh_audio.nvgt"
+
+const int SURVIVOR_CAGED = 0;
+const int SURVIVOR_FOLLOWING = 1;
+const int SURVIVOR_EXTRACTED = 2;
+
+class fh_survivor : fh_entity {
+	int state = SURVIVOR_CAGED;
+	double movement_time = 300;
+
+	private fh_astar finder;
+	private vector[] path;
+	private uint path_step = 0;
+	private timer movement_timer;
+	private timer repath_timer;
+	private double repath_interval = 1800;
+	private fh_sound@ beacon;
+
+	void place(double x, double y, double z) {
+		finder.configure(map);
+		move(x, y, z, false);
+		start_beacon();
+	}
+
+	private void start_beacon() {
+		if (@audio == null or @beacon != null) return;
+		@beacon = audio.play_3d("ui/beacon.ogg", x, y, z, true, 60, CAT_WORLD);
+	}
+
+	private void stop_beacon() {
+		if (@beacon == null) return;
+		beacon.destroy();
+		@beacon = null;
+	}
+
+	bool get_caged() const property {
+		return state == SURVIVOR_CAGED;
+	}
+
+	/* Frees this survivor to follow the player. Returns false if it was not
+	 * caged, so a mission's on_interact can tell whether anything happened. */
+	bool free() {
+		if (state != SURVIVOR_CAGED) return false;
+		state = SURVIVOR_FOLLOWING;
+		stop_beacon();
+		path.resize(0);
+		path_step = 0;
+		repath_timer.restart();
+		if (@audio != null) audio.play_direct("items/give.ogg", 80, CAT_UI);
+		return true;
+	}
+
+	void extract() {
+		state = SURVIVOR_EXTRACTED;
+		path.resize(0);
+	}
+
+	/* Walks toward target, one A* search at a time. Cheap enough to run
+	 * uncoupled from fh_game's shared, per-frame budgeted search: there are at
+	 * most a handful of survivors, each repathing every couple of seconds
+	 * rather than every frame, and each search is a short escort route rather
+	 * than a zombie's map-spanning hunt. */
+	void loop(fh_player@ target) {
+		if (state != SURVIVOR_FOLLOWING or @target == null or @map == null) return;
+		fh_entity::loop();
+		if (path_step >= path.length() and repath_timer.elapsed >= int64(repath_interval)) {
+			repath_timer.restart();
+			request_path_to(target.x, target.y, target.z);
+		}
+		if (path_step < path.length() and movement_timer.elapsed >= int64(movement_time)) {
+			movement_timer.restart();
+			vector step = path[path_step];
+			path_step++;
+			hfacing = calculate_angle(x, y, step.x, step.y);
+			move(step.x, step.y, step.z, true, "walk");
+		}
+	}
+
+	private void request_path_to(double tx, double ty, double tz) {
+		int sx = fh_trunc(x), sy = fh_trunc(y), sz = fh_trunc(z);
+		int gx = fh_trunc(tx), gy = fh_trunc(ty), gz = fh_trunc(tz);
+		if (sx == gx and sy == gy and sz == gz) return;
+		// Standing right next to the target is close enough; no need to path
+		// onto the exact cell it occupies.
+		if (abs(sx - gx) <= 1 and abs(sy - gy) <= 1 and sz == gz) return;
+		vector[]@ found = finder.find_now(sx, sy, sz, gx, gy, gz);
+		path = found;
+		path_step = 0;
+	}
+
+	void destroy() {
+		stop_beacon();
+	}
+}

@@ -1,0 +1,94 @@
+/* fh_paths.nvgt - where the game's files live.
+ *
+ * Two different places, and it matters which:
+ *
+ *   - The install directory holds everything shipped with the game: the sounds,
+ *     the maps, the weapon definitions, the default key bindings. It is read
+ *     only as far as the game is concerned, because a real installation may sit
+ *     somewhere the user cannot write, and because a compiled bundle puts these
+ *     next to the executable rather than in whatever directory the game happened
+ *     to be launched from.
+ *
+ *   - The user directory holds what the player changes: their options, their key
+ *     bindings, exported message logs.
+ *
+ * Nothing in the game addresses a file relatively. Running from source the
+ * install directory is the directory holding final_hour.nvgt; compiled, it is the
+ * directory holding the executable. Either way the game works no matter where it
+ * is started from.
+ */
+
+const string FH_COMPANY = "LowerElements";
+const string FH_APPLICATION = "Final Hour";
+
+/* Resolved once, on first use. */
+string fh_cached_install_root;
+string fh_cached_user_root;
+
+/* Normalises a directory path to forward slashes with a trailing slash. */
+string fh_tidy_directory(const string&in path) {
+	string result = path.replace("\\", "/");
+	if (!result.is_empty() and !result.ends_with("/")) result += "/";
+	return result;
+}
+
+/* The directory the game was installed into.
+ *
+ * The marker is the data folder: if it is not beside the starting point we look
+ * one level up, which is what lets the scripts in tests/ find the game without
+ * each of them having to know it is a directory below the root. */
+string fh_install_root() {
+	if (!fh_cached_install_root.is_empty()) return fh_cached_install_root;
+	string base;
+	if (SCRIPT_COMPILED) {
+		spec::path exe(SCRIPT_EXECUTABLE);
+		exe.make_parent();
+		base = fh_tidy_directory(exe.to_string());
+	} else {
+		base = fh_tidy_directory(SCRIPT_MAIN_PATH);
+	}
+	if (base.is_empty()) base = fh_tidy_directory(cwdir());
+	if (directory_exists(base + "data")) {
+		fh_cached_install_root = base;
+		return fh_cached_install_root;
+	}
+	if (directory_exists(base + "../data")) {
+		spec::path up(base);
+		up.make_directory();
+		up.make_parent();
+		up.make_absolute();
+		fh_cached_install_root = fh_tidy_directory(up.to_string());
+		if (directory_exists(fh_cached_install_root + "data")) return fh_cached_install_root;
+	}
+	// Give up gracefully and use where we started; the caller will report the
+	// missing file rather than silently reading the wrong one.
+	fh_cached_install_root = base;
+	return fh_cached_install_root;
+}
+
+/* The directory the player's own files go in, created on first use.
+ *
+ * Falling back to the install directory keeps a portable copy on a memory stick
+ * working, where there may be no per user profile worth writing to. */
+string fh_user_root() {
+	if (!fh_cached_user_root.is_empty()) return fh_cached_user_root;
+	string preferred = fh_tidy_directory(DIRECTORY_PREFERENCES(FH_COMPANY, FH_APPLICATION));
+	if (!preferred.is_empty()) {
+		if (directory_exists(preferred) or directory_create(preferred)) {
+			fh_cached_user_root = preferred;
+			return fh_cached_user_root;
+		}
+	}
+	fh_cached_user_root = fh_install_root();
+	return fh_cached_user_root;
+}
+
+/* A file or directory shipped with the game. */
+string fh_asset(const string&in relative) {
+	return fh_install_root() + relative;
+}
+
+/* A file belonging to the player. */
+string fh_user_file(const string&in relative) {
+	return fh_user_root() + relative;
+}
