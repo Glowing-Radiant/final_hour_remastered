@@ -171,8 +171,7 @@ rebinding, the location template editor, the pause menu, and the message buffers
 with relative or absolute timestamps.
 
 Missions: three objective modes on top of the ordinary match — rescue, lockdown
-and research — unlocked once a hundred zombies have been killed across normal
-offline play. See [Missions](#missions).
+and research. See [Missions](#missions).
 
 ## Deliberate differences from the original
 
@@ -338,11 +337,7 @@ since an old loader ignores elements it does not recognise:
 
 Three objective modes, layered on top of the ordinary zombies match rather than
 replacing it: the round curve, spawns and hell hounds all keep running underneath.
-They unlock once you have killed a hundred zombies across normal offline matches
-(**Play offline** or **Choose a map**, tracked as `lifetime_kills` in
-`options.json`); until then, **Missions** on the main menu just reports how many
-more kills are needed. Once unlocked it lists every map whose head declares a
-`<mission/>`.
+**Missions** on the main menu lists every map whose head declares a `<mission/>`.
 
 - **Rescue** (`maps/mission_rescue.map`) — free every caged survivor by standing
   next to them and pressing the interact key, then lead them to the extraction

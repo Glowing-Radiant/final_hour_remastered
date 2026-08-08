@@ -49,9 +49,6 @@ const string GAME_TITLE = "Final Hour";
  * that a remembered choice survives the game being moved or reinstalled. */
 const string MAP_DIRECTORY = "maps";
 const string DEFAULT_MAP = "maps/offline.map";
-/* How many zombies the player must have killed across all normal offline
- * matches before missions appear in the main menu. */
-const double MISSIONS_UNLOCK_KILLS = 100;
 
 sound_manager audio;
 weapon_library weapons;
@@ -180,14 +177,7 @@ void map_menu() {
 	play_offline(chosen);
 }
 
-/* Missions unlock after enough zombies have been killed in normal play; see
- * MISSIONS_UNLOCK_KILLS and where lifetime_kills is credited in run_match(). */
 void missions_menu() {
-	double kills = options.get_number("lifetime_kills", 0);
-	if (kills < MISSIONS_UNLOCK_KILLS) {
-		speak("Missions unlock after " + int(MISSIONS_UNLOCK_KILLS) + " zombie kills in normal play. You have killed " + int(kills) + " so far.");
-		return;
-	}
 	map_summary@[]@ maps = list_maps(fh_asset(MAP_DIRECTORY));
 	map_summary@[] mission_maps;
 	for (uint i = 0; i < maps.length(); i++) {
@@ -582,11 +572,6 @@ void run_match(const string&in map_path, fh_mission@ mission) {
 			break;
 		}
 	}
-	// The only place a match's final kill count is ever read; credited
-	// regardless of mode, since missions are locked until a normal match
-	// first reaches the threshold anyway.
-	options.set_number("lifetime_kills", options.get_number("lifetime_kills", 0) + player.kills);
-	options.save();
 	camera.stop_map_sources();
 	camera.release();
 	audio.clear();
