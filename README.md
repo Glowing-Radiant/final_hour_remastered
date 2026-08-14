@@ -89,6 +89,7 @@ nothing else decides whether a bullet hit something.
 | `include/fh_character.nvgt` | `server/libs/character.ts` | The four characters and their voices |
 | `include/fh_game.nvgt` | `server/libs/zomby_game.ts`, `game_mode.ts`, `powerups/` | The match: rounds, spawning, powerups, shot resolution |
 | `include/fh_survivor.nvgt` | — | A rescue mission's caged, then following, survivor |
+| `include/fh_bot.nvgt` | — | A computer teammate: an fh_player that plays itself |
 | `include/fh_missions.nvgt` | — | Mission objectives layered on top of the match: rescue, lockdown, research |
 | `include/fh_buffer.nvgt` | `client/libs/buffer.py` | The message history |
 | `include/fh_keys.nvgt` | `client/libs/keyconfig.py` | Key bindings |
@@ -133,9 +134,12 @@ pitch for shooting from high ground, footsteps that follow the tile you are on,
 wall bumps, falling damage, swimming and drowning, the sonar, zone names, the
 location template, and the radar.
 
-Combat: three weapon slots, the default knife, revolver and MP7 loadout, firing
-and dry firing, reloads timed to the reload sound, recoil, and bullets that stop
-at the first zombie or wall along their path.
+Combat: three weapon slots, firing and dry firing, reloads timed to the reload
+sound, recoil, and bullets that stop at the first zombie or wall along their path.
+What is in those three slots depends on who you are playing as.
+
+Bodies that are hit hard enough get thrown. See
+[Knockback](#knockback-hitting-things-hard-enough-to-move-them).
 
 Matches: the round curves, health and damage curves from the server, hell hound
 rounds every third round with the same one in four chance, wall buys, doors that
@@ -147,9 +151,9 @@ points, instakill, nuke and carpenter powerups.
 Grenades, with the pin pulled the moment you select one from the inventory.
 
 The four characters — Tank Dempsey, Nikolai Belinski, Doctor Edward Richtofen and
-Takeo Masaki — each with their own voice set. One is dealt to you at random when a
-match starts, as in the original, or you can pick from the options screen, where
-choosing plays a line so you can hear who you are getting.
+Takeo Masaki — each with their own voice set and their own weapons. One is dealt to
+you at random when a match starts, as in the original, or you can pick from the
+options screen, where choosing plays a line so you can hear who you are getting.
 
 They are not decoration. A character speaks up when they kill something, when they
 go down, when they are revived, when a magazine runs dry, when they buy something,
@@ -165,6 +169,12 @@ kills draw a remark at all.
 no mystery box in this port, because the documented map syntax has no element for
 one, so nothing fires those yet.
 
+Every weapon in the sound set is obtainable. See
+[The armoury](#the-armoury).
+
+Up to three computer teammates, who fight for themselves, go down, and have to be
+picked back up. See [Computer teammates](#computer-teammates).
+
 Interface: the main menu, options, an overall volume plus a trim per sound
 category, key
 rebinding, the location template editor, the pause menu, and the message buffers
@@ -173,9 +183,192 @@ with relative or absolute timestamps.
 Missions: three objective modes on top of the ordinary match — rescue, lockdown
 and research. See [Missions](#missions).
 
+## Knockback: hitting things hard enough to move them
+
+New to this port. In the original a zombie that is shot stands exactly where it
+stood and loses some health, and the only thing you hear is the weapon's impact
+sound. Here a hit that is heavy for the thing it lands on takes it off its feet
+and throws it back along the line of the shot.
+
+**What decides it.** The impulse is the damage divided by the zombie's full
+health, and health is the only number in the game that grows with the round: 150
+hit points at round one, nine hundred and fifty by round ten, several thousand by
+round thirty. So the same magnum that throws a round one shambler six tiles down
+a corridor will not shift a round ten one at all, and none of this has to know
+what a round is. Hellhounds carry a mass multiplier on top, because a hound is a
+great deal more animal than a zombie is man.
+
+That makes knockback an early and mid game phenomenon, which is the intent. Early
+on you can physically clear a doorway; by round fifteen only a grenade going off
+beside something will rock it; late on the horde is a wall you have to shoot
+through, exactly as it always was.
+
+Distance grows with the square root of the excess impulse, so an absurdly
+overpowered hit does not fire bodies out of the map. Eight tiles is the ceiling.
+
+**What you hear.** All of it, positionally, and none of it from new sound files —
+the whole thing is built from the sounds the game already ships, played at
+pitches that give them a different meaning:
+
+- The grunt as it leaves its feet, from where it was standing.
+- A tumble on every tile it crosses, which is that tile's own footstep pitched
+  down far enough to read as weight rather than a step. A body thrown across
+  gravel does not sound like one thrown across a wooden floor, and the flight
+  decelerates, so the direction of travel is legible by ear.
+- Whatever it stops against. A wall gets the sound walking into that wall would
+  make, so you can tell what it hit; another body gets the sound of walking into
+  a person, and the two of them share out what was left of the flight, which is
+  how a shotgun clears a doorway. Either way the body takes damage for the rest
+  of the distance it did not get to travel.
+- Thrown over an edge, it falls, through the same falling code that gives the
+  player the drop sounds and the tumbling facing — and it lands hard, at ten
+  points a tile.
+- Winded groaning from ground level while it is down, so you can hear both where
+  it landed and that it has not finished with you.
+- The shuffle of it getting back up.
+
+**While it is down** a zombie has no target, does not path, does not attack and
+does not cry on its own schedule, which is the whole tactical point of throwing
+one. It lies there for a second or so plus a quarter second for every tile it
+travelled, longer if it is badly hurt, and then gets up and comes back. More fire
+into a body already on the floor keeps it there rather than launching it again,
+so an automatic weapon pins rather than producing thirteen grunts a second.
+
+If it was already dead when the round arrived, the corpse flies anyway — that is
+most of the drama — and it does not get up. Its removal grace starts when it
+comes to rest rather than when it died, so a body thrown across a room does not
+vanish in mid air.
+
+**What throws things.** Any bullet or melee hit, at the damage it rolled;
+grenades, radially outward from the blast, at a force well above their damage
+number because the two are measured against different things; and a hellhound's
+death explosion, which throws everything else in range without hurting it. A
+captured research specimen is the one exception: it is docile and following you,
+and knocking it across the room would stand a mission up for no reason.
+
+`tests/knockback_test.nvgt` covers all of this.
+
+## The armoury
+
+`data/weapons/` ships sounds for twenty weapons and `weapons/` ships statistics
+for the same twenty, but until recently only nine of them existed as far as a
+match was concerned: three in the starting loadout and six on the walls of the
+maps. The other eleven were complete, balanced, fully voiced dead data.
+
+All twenty are now gettable. Ten are somebody's starting kit and twelve are for
+sale somewhere, and `tests/loadout_test.nvgt` walks the whole library and fails
+if any entry is neither.
+
+**Each character brings their own three weapons**, in the order the slots expect:
+melee, sidearm, primary. They are meant to play differently rather than to rank
+against one another, so each is strong somewhere and thin somewhere else.
+
+| | Melee | Sidearm | Primary | How it plays |
+| --- | --- | --- | --- | --- |
+| Tank Dempsey | knife | M1911 | MP7 | standard issue, and the yardstick the other three are balanced against |
+| Nikolai Belinski | knife | .357 magnum revolver | SKS | slower, and hits harder for it |
+| Doctor Edward Richtofen | knife | silenced Beretta | MG34 | a belt fed machine gun and almost nothing to fall back on |
+| Takeo Masaki | sword | Desert Eagle | hunting rifle | patient and lethal at range, with a sword for whatever gets close |
+
+Richtofen empties a seventy five round belt in under four seconds and has a five
+shot sidearm doing three hundred a round to fall back on. Takeo fires three
+quarters of a round a second and cannot defend himself at a distance between
+shots, which is why he is the one carrying a sword. The character menu says all
+of this before you choose.
+
+The remaining ten are wall buys. The compound sells every weapon that is not in
+somebody's kit, so it is the map to play if you want to see the whole armoury;
+the harbour and the outpost carry a subset each, chosen to suit the ground.
+
+| Weapon | Where | Cost |
+| --- | --- | --- |
+| M1911 | all three maps | 500 |
+| MP7 | all three maps | 1000 |
+| UTR45 | compound south room, harbour depot | 1200 |
+| M16 | compound utility room | 1300 |
+| Shotgun | compound south room | 1500 |
+| P90 | compound south room, harbour depot | 1750 |
+| Bolt action rifle | compound catwalk, outpost lookout deck | 1800 |
+| Dragunov | compound utility room, outpost lookout deck | 2000 |
+| Kar98k | compound utility room, outpost ground floor | 2200 |
+| AK47 | compound catwalk, harbour office | 2500 |
+| M60 | compound utility room, harbour office | 3000 |
+| M2 | compound utility room | 4000 |
+
+The expensive ones sit behind the doors you have to buy, so the order you can
+reach them in is still the order the map decides.
+
+## Computer teammates
+
+New to this port. The original is co-operative for up to four people over a
+network; offline it has always been one person alone. **Options, computer
+teammates** fills one, two or three of the other chairs. None is the default, and
+leaves the game exactly as it was.
+
+**A teammate is a player.** `fh_bot` derives from `fh_player` rather than from
+`fh_entity`, and that one decision is what the rest rests on: a teammate has
+health, three weapon slots, perks, points, a character, a way of dying and a way
+of being picked back up, all of which `fh_player` already was. Zombies, weapons,
+perks, falling and the knockback system therefore work on a teammate without
+knowing bots exist - `fh_game` keeps one array of combatants, and everything that
+used to say "the player" now says "somebody". The only thing that had to change
+in `fh_player` is the handful of places that talk to the screen reader, start the
+local heartbeat, or announce the bleed-out clock, since all three belong to the
+person holding the keyboard; they are guarded by `is_local`.
+
+**Nobody in a match is the same character as anybody else.** The four names are
+shuffled, you are dealt first - taking whoever you asked for - and the teammates
+take from what is left. Since a character is now also a weapon set, the number of
+teammates you choose is also how many of the other three armouries turn up.
+
+**You hear them, you do not read them.** Everything a teammate does happens out
+in the world on the players' mixer: their footsteps, their gunfire, their weapon
+changes, their character's voice when they kill something or go down. None of it
+is spoken to you. What the game does tell you is the part you cannot work out by
+ear - that someone is down, and that someone has been picked up. Your status key
+reads the squad out: health, kills, and how far off each of them is.
+
+**What they do.** Shoot the nearest zombie they can see within twenty two tiles,
+closing the distance if the shot is at the ragged edge of the weapon's reach and
+standing still to fire once it is not; fall back through primary, sidearm and
+melee as magazines empty and things get close; and otherwise keep within a few
+tiles of you. Every shot carries seven degrees of error, because a bot faces
+exactly what it is shooting at, and four perfect marksmen turn a round into a
+formality. They do not buy weapons, open doors or throw grenades - a teammate
+fights with what their character came with. Their reserve ammunition refills
+itself after nine seconds of being empty, which is the one thing they are given
+that you have to pay for; the reason is that a bot with no way to buy more is
+useful for four rounds and then furniture.
+
+**Going down.** With teammates in the match, going down is not dying. You lie
+there emitting a beacon until somebody reaches you. Picking someone up takes just
+under four seconds - half that with Speed Cola - and you have to stay with them
+for all of it, so reviving in the open with a round still coming is a decision
+rather than a keypress. Walking away drops it. Teammates will come for you from
+anywhere on the map, and they come before they do anything else, because a
+teammate that walks past a bleeding player to shoot something is not a teammate.
+
+The match ends when everyone is down at the same moment. Anyone still on the
+floor when a round ends gets up with it, so nobody is lost for good.
+
+**Solo is untouched.** With no teammates the match is solo, and dying ends it at
+once unless Quick Revive can pick you back up, exactly as before.
+`tests/bot_test.nvgt` checks both halves of that.
+
 ## Deliberate differences from the original
 
 Every one of these is commented at the point where it happens.
+
+- **Zombies get thrown by hits heavy enough to move them.** Nothing in the
+  original moves a body except its own feet. See
+  [Knockback](#knockback-hitting-things-hard-enough-to-move-them).
+- **Characters carry different weapons.** The original starts everybody with the
+  same knife, revolver and MP7 whoever they are, which makes the choice of
+  character purely a matter of whose voice you want in your ear. See
+  [The armoury](#the-armoury).
+- **There are computer teammates, and going down is not dying.** The original has
+  neither offline: it is one person, and dying ends the match. Both rules now hold
+  at once. See [Computer teammates](#computer-teammates).
 
 - **`calculate_angle` is corrected.** The original computes `270 - atan2(dy, dx)`,
   which maps east to 270 and north to 180, while its own special case for a zero
@@ -397,6 +590,33 @@ fifteen seconds.
 `shooting_test.nvgt` sweeps hit detection across angles and distances.
 `pathfinding_test.nvgt` times reachable, unreachable and long routes.
 
+`loadout_test.nvgt` checks that every weapon definition has the sounds it will
+ask for, that all four character kits name real weapons and start with a melee
+one, that no two kits are the same, that starting as somebody actually puts their
+kit in your hands, and - the check that matters most - that every weapon in the
+library is either somebody's starting kit or on sale on some map's wall. It loads
+every map to find out, and takes a few seconds.
+
+`bot_test.nvgt` deals in three computer teammates and checks the claim `fh_bot`
+rests on: that a teammate is a player. Three turn up, none of them is anybody
+else's character, each holds their own character's kit, they shoot zombies and
+their shots are counted to them rather than against your accuracy, a zombie
+standing on one hits it, and all three can go down without the match ending. Then
+the revive: interacting starts a pickup, walking away drops it, staying with them
+finishes it, and a teammate will come and pick *you* up. Finally that everyone
+being down at once ends the match, and that a match with no teammates still ends
+the moment you die. It waits out real revive timers, so it takes about a minute.
+
+`knockback_test.nvgt` throws bodies about. It scans the map for a direction with
+room to be thrown along and a direction with a wall close by, rather than
+assuming either, then checks that a round one zombie is thrown by a magnum's
+worth of force and a round fifteen one is not, that a grenade still rocks the
+round fifteen one, that a thrown body travels along the line of the shot and
+comes to rest somewhere it could stand, that a wall costs it health and does not
+swallow it, that a live one gets back up and a corpse does not, and finally that
+firing the weapon does all of this without anything having to be told to. It
+waits out real get-up timers, so it takes about half a minute.
+
 `mission_rescue_test.nvgt` frees every survivor on the rescue map and confirms
 they can all be led to extraction. `mission_research_test.nvgt` confirms the
 specimen survives a lethal hit, floors at its capture threshold, can be subdued
@@ -407,9 +627,16 @@ out — the second half waits out the real timer, so this one is the slowest of
 the three at around ninety seconds.
 
 They print to standard output. `character_test`, `shooting_test`,
-`pathfinding_test`, `mission_rescue_test` and `mission_research_test` are quick;
-`simulation_test` and `sandbox_test` are soak tests and take a couple of minutes
-each; `mission_lockdown_test` sits in between, at around a minute and a half.
+`pathfinding_test`, `loadout_test`, `mission_rescue_test` and
+`mission_research_test` are quick; `simulation_test` and `sandbox_test` are soak
+tests and take a couple of minutes each; `knockback_test`, `bot_test` and
+`mission_lockdown_test` sit in between, at around half a minute, a minute, and a
+minute and a half respectively.
+
+Note that `simulation_test` pins itself to Dempsey rather than taking whoever it
+is dealt. Rates of fire across the four characters now run from three quarters of
+a round a second to twenty, so an unpinned soak test reports a different accuracy
+every run for no reason worth reading.
 
 ## Going online
 

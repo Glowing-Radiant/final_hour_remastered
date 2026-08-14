@@ -1,0 +1,354 @@
+/* fh_bot.nvgt - a computer teammate.
+ *
+ * New to this port; there is no original-source equivalent. The original is a
+ * co-operative game played by up to four people over a network, and offline it
+ * has always been one person alone. This fills the other three chairs.
+ *
+ * A bot derives from fh_player rather than from fh_entity, which is the single
+ * decision the rest of this file rests on. A teammate has health, three weapon
+ * slots, perks, points, a character, a way of dying and a way of being picked
+ * back up - all of which fh_player already is. Deriving means zombies, weapons,
+ * perks, falling and the knockback system all work on a teammate without
+ * knowing bots exist: fh_game keeps one array of fh_player@ and everything that
+ * used to say "the player" now says "a combatant". The only thing that had to
+ * change in fh_player is the handful of places that talk to the screen reader
+ * or start the local heartbeat, which are guarded by is_local.
+ *
+ * What a bot does not get is anything the human has to earn by hand: it does
+ * not buy weapons, open doors, throw grenades or use the mystery box the game
+ * does not have. It fights with what its character came with, and its reserve
+ * ammunition refills itself, because a bot that runs dry has no way to buy more
+ * and would simply stand there.
+ */
+
+#include "fh_math.nvgt"
+#include "fh_map.nvgt"
+#include "fh_audio.nvgt"
+#include "fh_entity.nvgt"
+#include "fh_astar.nvgt"
+#include "fh_zombie.nvgt"
+#include "fh_character.nvgt"
+
+/* How far a bot will look for something to shoot. Beyond this it is not part of
+ * the fight and goes back to keeping up with the player. */
+const double BOT_ENGAGE_RANGE = 22;
+/* How close it tries to be before firing, as a fraction of the weapon's own
+ * reach. Standing at the very edge of a rifle's range and firing through three
+ * intervening zombies is not what a teammate is for. */
+const double BOT_PREFERRED_RANGE_FACTOR = 0.6;
+/* How far it will drift from the player with nothing to do, and how close it
+ * comes back to. Wider than it sounds, because a teammate stapled to your
+ * shoulder blocks the doorway you are backing through. */
+const double BOT_LEASH_RANGE = 9;
+const double BOT_REGROUP_RANGE = 4;
+/* Degrees of error on every shot. A bot faces exactly what it is shooting at,
+ * so without this it would never miss, and four perfect marksmen turn a round
+ * into a formality. */
+const double BOT_SPREAD = 7;
+/* Pace. Bots walk at the player's walking speed rather than sprinting, so you
+ * can always hear where they are relative to you. */
+const double BOT_MOVE_TIME = 290;
+const double BOT_REPATH_INTERVAL = 1200;
+/* How long a bot's reserve takes to refill once it is empty. Long enough that
+ * running dry in the middle of a horde is a real, audible problem. */
+const double BOT_RESUPPLY_TIME = 9000;
+
+class fh_bot : fh_player {
+	private fh_astar finder;
+	private vector[] path;
+	private uint path_step = 0;
+	private timer movement_timer;
+	private timer repath_timer;
+	private timer resupply_timer;
+	private timer chatter_timer;
+	/* Where the current path was asked to go, so a goal that has since moved a
+	 * long way can be noticed without repathing every frame. */
+	private double goal_x = 0, goal_y = 0, goal_z = 0;
+	private bool have_goal = false;
+	/* The bleeding teammate this one is currently hauling up, and how long it
+	 * has been at it. */
+	private fh_player@ helping;
+	private timer helping_timer;
+	/* The loop that tells you where a downed teammate is lying. */
+	private fh_sound@ down_beacon;
+	private bool announced_down = false;
+
+	fh_bot() {
+		// Everything this teammate does happens somewhere out in the world, not
+		// in the player's head: footsteps, gunfire, wall bumps, its voice.
+		category = CAT_PLAYERS;
+		sounds_are_local = false;
+		is_local = false;
+		max_hp = 100;
+		hp = 100;
+		movetime = BOT_MOVE_TIME;
+		walktime = BOT_MOVE_TIME;
+	}
+
+	/* The camera hook belongs to the local player alone; a teammate moving must
+	 * not drag the listener around with it. */
+	void on_moved() {}
+	void on_turned() {}
+
+	string get_who() const property {
+		return @character != null ? character.display_name : name;
+	}
+
+	void deploy(fh_game@ owner, weapon_library@ library, const string&in character_id, double x, double y, double z) {
+		@this.game = owner;
+		@this.library = library;
+		fh_character chosen;
+		chosen.configure(audio, character_id);
+		// A teammate speaks from where they are standing, which is most of what
+		// makes them feel present.
+		chosen.positional = true;
+		chosen.volume = 85;
+		@character = chosen;
+		finder.configure(map);
+		in_match = true;
+		reset_to_defaults();
+		move(fh_trunc(x), fh_trunc(y), fh_trunc(z), false);
+		character.set_position(this.x, this.y, this.z);
+		if (@audio != null) audio.play_3d("ui/online.ogg", this.x, this.y, this.z, false, 70, CAT_PLAYERS);
+	}
+
+	/* --- the frame ------------------------------------------------------ */
+
+	/* Called by fh_game once per frame, after fh_player::loop() has done the
+	 * health regeneration, weapon timers and character speech that every player
+	 * gets. */
+	void think() {
+		if (@game == null or @map == null or !in_match) return;
+		if (@character != null) character.set_position(x, y, z);
+		if (dead) {
+			hold_down_beacon();
+			return;
+		}
+		clear_down_beacon();
+		keep_supplied();
+		// Picking a teammate up comes before everything else. A bot that walks
+		// past a bleeding player to shoot something is not a teammate.
+		if (advance_help()) return;
+		fh_zombie@ target = find_target_zombie();
+		if (@target != null) engage(target);
+		else regroup();
+		advance_path();
+	}
+
+	/* --- going down ------------------------------------------------------ */
+
+	/* A downed teammate is a looping sound on the floor. It is the only way you
+	 * have of finding them, so it starts the moment they go down and does not
+	 * stop until they are back up. */
+	private void hold_down_beacon() {
+		if (!announced_down) {
+			announced_down = true;
+			path.resize(0);
+			path_step = 0;
+			@helping = null;
+		}
+		if (@down_beacon != null) {
+			down_beacon.set_position(x, y, z);
+			return;
+		}
+		if (@audio == null) return;
+		@down_beacon = audio.play_3d("death/loop.ogg", x, y, z, true, 70, CAT_PLAYERS);
+	}
+
+	private void clear_down_beacon() {
+		announced_down = false;
+		if (@down_beacon == null) return;
+		down_beacon.destroy();
+		@down_beacon = null;
+	}
+
+	/* --- picking teammates up -------------------------------------------- */
+
+	/* Returns true if this bot is busy with a revive and should do nothing
+	 * else this frame. */
+	private bool advance_help() {
+		if (@helping != null and !helping.dead) @helping = null;
+		if (@helping == null) @helping = game.nearest_downed(this);
+		if (@helping == null) return false;
+		if (!game.within_revive_reach(this, helping)) {
+			// Not there yet: walk to them, and start the clock again when we
+			// arrive, so a bot cannot revive from across the room by standing
+			// still somewhere else first.
+			helping_timer.restart();
+			set_goal(helping.x, helping.y, helping.z);
+			advance_path();
+			return true;
+		}
+		path.resize(0);
+		path_step = 0;
+		if (helping_timer.elapsed >= int64(game.revive_duration_for(this))) {
+			game.finish_revive(helping, this);
+			@helping = null;
+		}
+		return true;
+	}
+
+	/* --- fighting -------------------------------------------------------- */
+
+	/* The nearest live zombie this bot can see. Sight matters: a bot that
+	 * shoots through the wall it is standing behind sounds broken, and the
+	 * bullet would stop at that wall anyway. */
+	private fh_zombie@ find_target_zombie() {
+		fh_zombie@ best = null;
+		double best_distance = 0;
+		for (uint i = 0; i < game.zombies.length(); i++) {
+			fh_zombie@ zed = game.zombies[i];
+			if (zed.dead or zed.removed) continue;
+			if (zed.is_specimen and !zed.captured) continue;
+			double d = get_3d_distance(x, y, z, zed.x, zed.y, zed.z);
+			if (d > BOT_ENGAGE_RANGE) continue;
+			if (@best != null and d >= best_distance) continue;
+			if (!map.clear_line(x, y, z, zed.x, zed.y, zed.z)) continue;
+			@best = zed;
+			best_distance = d;
+		}
+		return best;
+	}
+
+	private void engage(fh_zombie@ target) {
+		double d = get_3d_distance(x, y, z, target.x, target.y, target.z);
+		hfacing = calculate_angle(x, y, target.x, target.y);
+		vfacing = 0;
+		choose_weapon(d);
+		fh_weapon@ w = active_weapon;
+		if (@w == null) return;
+		// Close the distance if the shot is at the ragged edge of the weapon's
+		// reach, and stand still to shoot once it is not.
+		if (d > w.range * BOT_PREFERRED_RANGE_FACTOR) set_goal(target.x, target.y, target.z);
+		else {
+			path.resize(0);
+			path_step = 0;
+			have_goal = false;
+		}
+		if (d > w.range) return;
+		fire_at(target);
+	}
+
+	/* Primary until it needs reloading, sidearm while it does, melee for
+	 * anything that has got close enough to swing at. Deliberately simple: the
+	 * interesting differences between bots come from their characters' kit, not
+	 * from clever weapon handling. */
+	private void choose_weapon(double distance) {
+		int melee_slot = -1, best_slot = -1;
+		for (uint i = 0; i < weapons.length(); i++) {
+			fh_weapon@ w = weapons[i];
+			if (w.melee) {
+				if (melee_slot < 0) melee_slot = int(i);
+				continue;
+			}
+			if (w.ammo <= 0 and w.reserved_ammo <= 0) continue;
+			if (w.locked) continue;
+			if (distance > w.range) continue;
+			if (best_slot < 0 or w.damage > weapons[uint(best_slot)].damage) best_slot = int(i);
+		}
+		if (melee_slot >= 0 and distance <= weapons[uint(melee_slot)].range and best_slot < 0) best_slot = melee_slot;
+		if (melee_slot >= 0 and distance <= 1.5) best_slot = melee_slot;
+		if (best_slot < 0 or best_slot == active_slot) return;
+		switch_weapon(best_slot);
+	}
+
+	private void fire_at(fh_zombie@ target) {
+		fh_weapon@ w = active_weapon;
+		if (@w == null or !w.can_fire(double_tap)) return;
+		if (!w.melee and w.ammo < w.shot_cost) {
+			// Out of the magazine: reload, which locks the weapon for exactly as
+			// long as the reload sound lasts, same as it does for you.
+			if (w.reserved_ammo > 0) w.reload(speed_cola);
+			else if (@audio != null) play_sound(w.dry_path, false, 70);
+			return;
+		}
+		w.fire_clock.restart();
+		play_sound(w.fire_path, false, 100);
+		if (!w.melee) w.ammo -= w.shot_cost;
+		total_shots += 1;
+		// Nobody is that good. See BOT_SPREAD.
+		double aim = wrap_angle(hfacing + (random_float() * 2 - 1) * BOT_SPREAD);
+		game.resolve_shot_from(this, w, aim, 0);
+	}
+
+	/* A bot cannot buy ammunition, so its reserve refills itself once it is
+	 * empty. This is the one place a teammate is given something the player has
+	 * to pay for, and it is why: the alternative is a teammate that is useful
+	 * for four rounds and then furniture. */
+	private void keep_supplied() {
+		fh_weapon@ w = active_weapon;
+		if (@w == null or w.melee) return;
+		if (w.ammo > 0 or w.reserved_ammo > 0) {
+			resupply_timer.restart();
+			return;
+		}
+		if (resupply_timer.elapsed < int64(BOT_RESUPPLY_TIME)) return;
+		resupply_timer.restart();
+		w.reserved_ammo = w.max_reserved_ammo;
+		play_sound("items/recieve.ogg", false, 60);
+	}
+
+	/* --- keeping up ------------------------------------------------------ */
+
+	/* Nothing to shoot: stay within earshot of the player. A teammate that
+	 * wanders off is worse than no teammate, because you spend the round
+	 * wondering where the gunfire went. */
+	private void regroup() {
+		fh_player@ leader = game.player;
+		if (@leader == null) return;
+		double d = get_3d_distance(x, y, z, leader.x, leader.y, leader.z);
+		if (d <= BOT_REGROUP_RANGE) {
+			path.resize(0);
+			path_step = 0;
+			have_goal = false;
+			return;
+		}
+		if (d < BOT_LEASH_RANGE and !have_goal) return;
+		set_goal(leader.x, leader.y, leader.z);
+	}
+
+	/* --- walking --------------------------------------------------------- */
+
+	/* Asks for a route, but only when the old one has run out or the goal has
+	 * moved somewhere else entirely. Bots search with their own fh_astar rather
+	 * than through fh_game's frame-metered zombie queue - there are at most
+	 * three of them, repathing about once a second, which is the same reasoning
+	 * fh_survivor uses. */
+	private void set_goal(double tx, double ty, double tz) {
+		bool moved_far = !have_goal or get_3d_distance(goal_x, goal_y, goal_z, tx, ty, tz) > 2;
+		bool exhausted = path_step >= path.length();
+		if (!moved_far and !exhausted) return;
+		if (repath_timer.elapsed < int64(BOT_REPATH_INTERVAL) and !exhausted) return;
+		repath_timer.restart();
+		goal_x = tx;
+		goal_y = ty;
+		goal_z = tz;
+		have_goal = true;
+		int sx = fh_trunc(x), sy = fh_trunc(y), sz = fh_trunc(z);
+		int gx = fh_trunc(tx), gy = fh_trunc(ty), gz = fh_trunc(tz);
+		// Already there, or near enough that walking onto the exact cell would
+		// just shove whoever is standing on it.
+		if (abs(sx - gx) <= 1 and abs(sy - gy) <= 1 and sz == gz) {
+			path.resize(0);
+			path_step = 0;
+			return;
+		}
+		path = finder.find_now(sx, sy, sz, gx, gy, gz);
+		path_step = 0;
+	}
+
+	private void advance_path() {
+		if (path_step >= path.length()) return;
+		if (movement_timer.elapsed < int64(movetime * (is_water_tile(this.tile) ? 3.0 : 1.0))) return;
+		movement_timer.restart();
+		vector step = path[path_step];
+		path_step++;
+		hfacing = calculate_angle(x, y, step.x, step.y);
+		move(step.x, step.y, step.z, true, "walk");
+	}
+
+	void destroy() {
+		clear_down_beacon();
+		if (@character != null) character.silence();
+	}
+}

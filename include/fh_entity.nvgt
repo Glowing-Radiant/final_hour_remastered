@@ -70,11 +70,16 @@ class fh_entity {
 
 	/* Plays one of this entity's sounds. Offsets let a sound come from just
 	 * beside the entity, which is how footsteps sound like they come from the
-	 * ground and wall bumps from the wall you walked into. */
-	fh_sound@ play_sound(const string&in path, bool looping = false, double volume = 100, double dx = 0, double dy = 0, double dz = 0) {
+	 * ground and wall bumps from the wall you walked into.
+	 *
+	 * Pitch is a percentage of the recorded speed. It exists so that the same
+	 * small set of sound files can carry more than one meaning: a footstep
+	 * played at two thirds speed is not a step any more, it is weight hitting
+	 * the ground, which is what a body thrown across a room sounds like. */
+	fh_sound@ play_sound(const string&in path, bool looping = false, double volume = 100, double dx = 0, double dy = 0, double dz = 0, double pitch = 100) {
 		if (@audio == null) return null;
-		if (sounds_are_local) return audio.play_direct(path, volume, category, looping);
-		return audio.play_3d(path, x + dx, y + dy, z + dz, looping, volume, category);
+		if (sounds_are_local) return audio.play_direct(path, volume, category, looping, pitch);
+		return audio.play_3d(path, x + dx, y + dy, z + dz, looping, volume, category, pitch);
 	}
 
 	/* Places the entity, plays a footstep and reacts to the tile underneath.
@@ -238,6 +243,16 @@ class fh_player : fh_entity {
 	bool in_match = false;
 	bool weapons_locked = true;
 
+	/* False for a computer teammate. fh_bot derives from this class rather than
+	 * from fh_entity, because a teammate is a player in every way that matters -
+	 * it has health, three weapon slots, perks, points, a character and a way of
+	 * dying - and deriving means zombies, weapons and perks all work on one
+	 * without knowing it exists. What it must not do is talk to the screen
+	 * reader, start the local heartbeat, or announce its own revive timer, since
+	 * all three belong to the person holding the keyboard. Everywhere that
+	 * distinction matters is guarded by this flag. */
+	bool is_local = true;
+
 	/* Death and revival, from player.ts. */
 	timer revive_timer;
 	double revive_time = 60000;
@@ -281,6 +296,9 @@ class fh_player : fh_entity {
 	 * game overrides where this goes so that messages also land in the buffers.
 	 */
 	void notify(const string&in message, const string&in earcon = "") {
+		// A teammate has nobody to tell. What the player needs to know about one
+		// - that it went down, that it is back up - fh_game announces itself.
+		if (!is_local) return;
 		if (!earcon.is_empty() and @audio != null) audio.play_direct(earcon, 100, CAT_UI);
 		if (@game != null) game.message(message);
 		else speak(message);
@@ -305,10 +323,13 @@ class fh_player : fh_entity {
 		active_slot = -1;
 		// Unlock before drawing, or switch_weapon refuses to hand anything over.
 		weapons_locked = false;
-		give_weapon("knife");
-		give_weapon("357_magnum_revolver");
-		give_weapon("mp7");
-		switch_weapon(1);
+		// Each character brings their own three weapons; see character_loadout
+		// in fh_character.nvgt. Anyone without a character gets the original's
+		// knife, revolver and MP7.
+		string[] kit = @character != null ? character.loadout : LOADOUT_DEFAULT;
+		for (uint i = 0; i < kit.length(); i++) give_weapon(kit[i]);
+		// The sidearm is what you come up holding, as in the original.
+		switch_weapon(weapons.length() > 1 ? 1 : 0);
 		max_hp = 100;
 		hp = 100;
 		dead = false;
@@ -347,8 +368,13 @@ class fh_player : fh_entity {
 		active_slot = slot;
 		fh_weapon@ w = active_weapon;
 		if (@w != null) {
-			if (@audio != null) audio.play_direct("weapons/" + w.name + "/draw", 100, CAT_SELF);
-			speak(@library != null ? library.display_name(w.name) : w.name);
+			// A teammate changing weapons is something you hear from where they
+			// are standing, not something said to you.
+			if (!is_local) play_sound("weapons/" + w.name + "/draw", false, 80);
+			else {
+				if (@audio != null) audio.play_direct("weapons/" + w.name + "/draw", 100, CAT_SELF);
+				speak(@library != null ? library.display_name(w.name) : w.name);
+			}
 		}
 		return true;
 	}
@@ -489,7 +515,9 @@ class fh_player : fh_entity {
 		revivable_announced = false;
 		revive_timer.restart();
 		say(SAY_DEATH, VOCAL_ALWAYS);
-		if (@audio != null) audio.play_direct("death/start.ogg", 100, CAT_UI);
+		if (is_local) {
+			if (@audio != null) audio.play_direct("death/start.ogg", 100, CAT_UI);
+		} else play_sound("death/start.ogg", false, 90);
 		if (@game != null) game.on_player_died(this);
 	}
 
@@ -501,12 +529,17 @@ class fh_player : fh_entity {
 		hp = max_hp;
 		revive_time = 60000;
 		say(SAY_REVIVE, VOCAL_ALWAYS);
-		if (@audio != null) audio.play_direct("death/end.ogg", 100, CAT_UI);
+		if (is_local) {
+			if (@audio != null) audio.play_direct("death/end.ogg", 100, CAT_UI);
+		} else play_sound("death/end.ogg", false, 90);
 		if (!silent) notify("You have been revived.");
 	}
 
+	/* The heartbeat is your own pulse, so a teammate never has one. That they
+	 * are in trouble is something you work out from their voice and from how
+	 * close the zombies around them sound. */
 	private void start_low_health() {
-		if (@heartbeat != null or @audio == null) return;
+		if (!is_local or @heartbeat != null or @audio == null) return;
 		@heartbeat = audio.play_direct("death/heartbeat.ogg", 100, CAT_UI, true);
 	}
 
@@ -526,7 +559,7 @@ class fh_player : fh_entity {
 		fall_distance = 0;
 		stunned = true;
 		stunned_clock.restart();
-		if (@audio != null) audio.play_direct("death/start.ogg", 60, CAT_SELF);
+		play_sound("death/start.ogg", false, 60);
 		if (damage > 0) take_damage(damage);
 	}
 
@@ -553,7 +586,10 @@ class fh_player : fh_entity {
 			if (!dead and hp < max_hp) hp += 1;
 		}
 		if (quick_revive and revive_time == 60000) revive_time = 30000;
-		if (dead and !revivable_announced and revive_timer.elapsed >= int64(revive_time)) {
+		// The bleed-out clock and what it announces are the local player's. A
+		// downed teammate simply waits to be picked up; fh_game revives whoever
+		// is still down when the round ends.
+		if (is_local and dead and !revivable_announced and revive_timer.elapsed >= int64(revive_time)) {
 			revivable_announced = true;
 			if (@audio != null) audio.play_direct("death/timer_up.ogg", 100, CAT_UI);
 			// Solo players with quick revive get themselves back up.
@@ -577,16 +613,16 @@ class fh_player : fh_entity {
 			in_water = true;
 			drownable = false;
 			drown_clock.restart();
-			if (@audio != null) audio.play_direct("foley/swim/start/", 100, CAT_SELF);
+			play_sound("foley/swim/start/");
 		} else if (!under and in_water) {
 			in_water = false;
 			drownable = false;
-			if (@audio != null) audio.play_direct("foley/swim/end/", 100, CAT_SELF);
+			play_sound("foley/swim/end/");
 		}
 		if (!drownable and drown_clock.elapsed >= 30000 and !dead) drownable = true;
 		if (in_water and drownable and !dead and drown_clock.elapsed >= 3000) {
 			drown_clock.restart();
-			if (@audio != null) audio.play_direct("foley/swim/drown/", 100, CAT_SELF);
+			play_sound("foley/swim/drown/");
 			take_damage(5);
 		}
 	}

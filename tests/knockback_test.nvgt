@@ -1,0 +1,222 @@
+/* Knockback test: does a hit heavy enough for the thing it lands on throw it,
+ * and does the thrown body behave once it is in the air?
+ *
+ * Everything here drives fh_zombie::loop() directly rather than fh_game::loop(),
+ * so the round spawner never runs and the only zombie in the match is the one
+ * under test. Most checks call knock_back() with a known force, because
+ * roll_damage() varies by a factor of nearly seven and a test should not; one
+ * check goes through game.fire() to prove the wiring from the trigger.
+ *
+ * The map is scanned for a direction with room to be thrown in and a direction
+ * with a wall close by, rather than assuming either, so this does not quietly
+ * become a test of maps/offline.map's furniture.
+ */
+
+#include "fh_math.nvgt"
+#include "fh_audio.nvgt"
+#include "fh_map.nvgt"
+#include "fh_map_loader.nvgt"
+#include "fh_objects.nvgt"
+#include "fh_weapons.nvgt"
+#include "fh_entity.nvgt"
+#include "fh_astar.nvgt"
+#include "fh_zombie.nvgt"
+#include "fh_game.nvgt"
+#include "fh_camera.nvgt"
+#include "fh_buffer.nvgt"
+
+sound_manager audio;
+weapon_library weapons;
+buffer_set buffers;
+world_map@ map;
+int failures = 0;
+
+/* Where everything is set up from; the same open spot maps/offline.map's
+ * shooting test uses. */
+const double ORIGIN_X = 0;
+const double ORIGIN_Y = -8;
+const double ORIGIN_Z = 0;
+
+void check(const string&in what, bool ok) {
+	println((ok ? "  ok   " : "  FAIL ") + what);
+	if (!ok) failures++;
+}
+
+/* The integer step a throw along this angle takes, which is how launch() works
+ * it out: bodies travel the same eight way grid everything else moves on. */
+int step_x(int angle) { return int(round(sin(radians(snap_angle(angle, 45))), 0)); }
+int step_y(int angle) { return int(round(cos(radians(snap_angle(angle, 45))), 0)); }
+
+/* How many whole tiles are walkable in a direction before something stops you. */
+int open_run(int angle, int limit = 12) {
+	int sx = step_x(angle), sy = step_y(angle);
+	int d = 0;
+	while (d < limit) {
+		int cx = fh_trunc(ORIGIN_X) + sx * (d + 1);
+		int cy = fh_trunc(ORIGIN_Y) + sy * (d + 1);
+		if (!map.in_bounds(cx, cy, ORIGIN_Z)) break;
+		if (map.is_unwalkable_cell(cx, cy, fh_trunc(ORIGIN_Z))) break;
+		d++;
+	}
+	return d;
+}
+
+fh_zombie@ place(fh_game@ game, double x, double y, double z, double hp) {
+	game.zombies.resize(0);
+	fh_zombie zed;
+	zed.configure(map, audio, "target");
+	@zed.game = game;
+	zed.setup(x, y, z, hp, 30);
+	game.zombies.insert_last(zed);
+	return zed;
+}
+
+/* Advances one zombie until it stops flying, or gives up. */
+bool run_until_rest(fh_zombie@ zed, int64 timeout = 8000) {
+	uint64 started = ticks();
+	while (ticks() - started < uint64(timeout)) {
+		wait(5);
+		audio.loop();
+		zed.loop();
+		if (!zed.thrown) return true;
+	}
+	return false;
+}
+
+/* Advances one zombie until it is neither flying nor on the floor. */
+bool run_until_up(fh_zombie@ zed, int64 timeout = 15000) {
+	uint64 started = ticks();
+	while (ticks() - started < uint64(timeout)) {
+		wait(5);
+		audio.loop();
+		zed.loop();
+		if (!zed.knocked) return true;
+	}
+	return false;
+}
+
+void main() {
+	if (!directory_exists("data")) chdir("..");
+	show_window("Final Hour knockback test");
+	audio.init(false);
+	audio.set_category_volume(CAT_MUSIC, 0);
+	audio.set_category_volume(CAT_AMBIENCE, 0);
+	weapons.load_all(audio);
+
+	map_loader loader;
+	@map = loader.load("maps/offline.map", audio);
+	if (@map == null) {
+		println("MAP LOAD FAILED: " + loader.error);
+		return;
+	}
+
+	fh_player player;
+	player.configure(map, audio, "you");
+	fh_camera camera;
+	camera.configure(map, audio);
+	fh_game game;
+	game.configure(map, audio, weapons, player, buffers);
+	camera.set_focus(player);
+	game.start();
+	// The round spawner is never given a chance to run, but clear its zombies
+	// out anyway so nothing but the one under test is ever in the list.
+	game.zombies.resize(0);
+	player.move(ORIGIN_X, ORIGIN_Y, ORIGIN_Z, false);
+	player.max_hp = 1000000;
+	player.hp = 1000000;
+
+	// Pick a direction with room to be thrown in, and one with a wall close by.
+	int clear_angle = -1;
+	int wall_angle = -1, wall_run = 0;
+	for (int a = 0; a < 360; a += 45) {
+		int run = open_run(a);
+		if (clear_angle < 0 and run >= 8) clear_angle = a;
+		if (wall_angle < 0 and run >= 2 and run <= 7) {
+			wall_angle = a;
+			wall_run = run;
+		}
+	}
+	check("the map has eight clear tiles to throw a body along", clear_angle >= 0);
+	if (clear_angle < 0) {
+		println("" + (failures + 1) + " CHECK(S) FAILED");
+		return;
+	}
+	println("  using " + direction_name(clear_angle) + " for throws"
+		+ (wall_angle >= 0 ? ", " + direction_name(wall_angle) + " for the wall at " + wall_run + " tiles" : ", no wall within seven tiles"));
+
+	int csx = step_x(clear_angle), csy = step_y(clear_angle);
+
+	// --- a light body is thrown -------------------------------------------
+	// Health comes from the game's own round curve rather than a number typed
+	// in here, so this stays a test of the relationship between the two rather
+	// than of one particular pair of constants.
+	double zx = ORIGIN_X + csx * 2, zy = ORIGIN_Y + csy * 2;
+	fh_zombie@ light = place(game, zx, zy, ORIGIN_Z, game.calculate_hp(1));
+	bool went = light.knock_back(clear_angle, 1100, player);
+	check("a round one zombie is thrown by a magnum's worth of force", went);
+	check("being thrown takes it out of the fight", light.knocked and !light.has_target);
+	check("it is in the air, not on the floor, to begin with", light.thrown and !light.downed);
+	check("it comes to rest inside eight seconds", run_until_rest(light));
+	double travelled = get_2d_distance(zx, zy, light.x, light.y);
+	println("  travelled " + fh_number(travelled, 1) + " tiles, hp " + int(light.hp) + " of " + int(light.max_hp));
+	check("it travelled at least two tiles", travelled >= 2);
+	check("it travelled along the line of the shot",
+		(light.x - zx) * csx >= 0 and (light.y - zy) * csy >= 0
+		and (csx == 0 ? light.x == zx : true) and (csy == 0 ? light.y == zy : true));
+	check("it came to rest somewhere it could stand", !map.is_unwalkable_cell(fh_trunc(light.x), fh_trunc(light.y), fh_trunc(light.z)));
+	check("it is on the floor once it stops", light.downed and !light.thrown);
+	check("it is alive, so it should get back up", !light.dead);
+	check("it gets back up inside fifteen seconds", run_until_up(light));
+	check("and is fighting again once it is up", !light.dead and !light.knocked);
+
+	// --- a heavy body is not ----------------------------------------------
+	fh_zombie@ heavy = place(game, zx, zy, ORIGIN_Z, game.calculate_hp(15));
+	bool moved = heavy.knock_back(clear_angle, 1100, player);
+	check("a round fifteen zombie shrugs off the same hit", !moved and !heavy.knocked);
+	check("and does not move an inch", heavy.x == zx and heavy.y == zy);
+	// The same body, hit by something that is not a rifle round.
+	bool blasted = heavy.knock_back(clear_angle, GRENADE_BLAST_FORCE, player);
+	check("but a grenade going off beside it still rocks it", blasted and heavy.thrown);
+	check("though it barely moves compared with the light one",
+		run_until_rest(heavy) and get_2d_distance(zx, zy, heavy.x, heavy.y) < travelled);
+	println("  the round fifteen body moved " + fh_number(get_2d_distance(zx, zy, heavy.x, heavy.y), 1) + " tiles");
+
+	// --- into a wall -------------------------------------------------------
+	if (wall_angle >= 0) {
+		int wsx = step_x(wall_angle), wsy = step_y(wall_angle);
+		double wx = ORIGIN_X + wsx * wall_run, wy = ORIGIN_Y + wsy * wall_run;
+		fh_zombie@ slammed = place(game, wx, wy, ORIGIN_Z, game.calculate_hp(1));
+		slammed.knock_back(wall_angle, 4000, player);
+		check("a body thrown at a wall stops at it", run_until_rest(slammed));
+		check("it did not end up inside the wall", !map.is_unwalkable_cell(fh_trunc(slammed.x), fh_trunc(slammed.y), fh_trunc(slammed.z)));
+		check("hitting the wall cost it health", slammed.hp < slammed.max_hp);
+		println("  wall slam left it on " + int(slammed.hp) + " of " + int(slammed.max_hp));
+	} else {
+		println("  skipped the wall checks: no wall within seven tiles of the origin");
+	}
+
+	// --- a corpse flies too, and stays down --------------------------------
+	fh_zombie@ corpse = place(game, zx, zy, ORIGIN_Z, game.calculate_hp(1));
+	corpse.apply_damage(1000000, player);
+	check("the body is dead before it is hit again", corpse.dead);
+	check("a corpse is thrown just as a live one is", corpse.knock_back(clear_angle, 1100, player) and corpse.thrown);
+	check("and it lands", run_until_rest(corpse));
+	check("it moved while dead", get_2d_distance(zx, zy, corpse.x, corpse.y) >= 2);
+	check("a corpse never gets back up", !run_until_up(corpse, 6000) and corpse.downed);
+	check("but it is reaped once its death sound has finished", corpse.removed);
+
+	// --- through the trigger ------------------------------------------------
+	double fx = ORIGIN_X + csx * 3, fy = ORIGIN_Y + csy * 3;
+	fh_zombie@ shot = place(game, fx, fy, ORIGIN_Z, game.calculate_hp(1));
+	player.face(calculate_angle(player.x, player.y, fx, fy), 0, 0);
+	fh_weapon@ w = player.active_weapon;
+	w.fire_clock.force(100000);
+	w.ammo = w.max_ammo;
+	game.fire(false);
+	check("firing on it throws it, without anything having to be told to", shot.knocked);
+	check("and it goes away from the shooter",
+		run_until_rest(shot) and get_2d_distance(player.x, player.y, shot.x, shot.y) > get_2d_distance(player.x, player.y, fx, fy));
+
+	if (failures == 0) println("ALL CHECKS PASSED");
+	else println("" + failures + " CHECK(S) FAILED");
+}

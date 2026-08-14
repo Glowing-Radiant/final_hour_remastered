@@ -1,0 +1,255 @@
+/* Bot test: do computer teammates turn up, fight, get hurt, go down and get
+ * picked back up - and does the match end at the right moment?
+ *
+ * The interesting claim fh_bot makes is that a teammate is a player: it derives
+ * from fh_player, so zombies, weapons, perks and the knockback system are all
+ * meant to work on one without knowing bots exist. Most of what is checked here
+ * is that claim. A zombie's attack() is called directly rather than waited for,
+ * because whether it hits a teammate standing next to it is a rule, not a race.
+ *
+ * Everyone is given a great deal of health first. Without that the test is at
+ * the mercy of whichever round it happens to be in, and a teammate eaten
+ * halfway through a revive check turns a real failure and a stray zombie into
+ * the same red line.
+ */
+
+#include "fh_math.nvgt"
+#include "fh_audio.nvgt"
+#include "fh_map.nvgt"
+#include "fh_map_loader.nvgt"
+#include "fh_objects.nvgt"
+#include "fh_weapons.nvgt"
+#include "fh_entity.nvgt"
+#include "fh_astar.nvgt"
+#include "fh_zombie.nvgt"
+#include "fh_survivor.nvgt"
+#include "fh_missions.nvgt"
+#include "fh_bot.nvgt"
+#include "fh_game.nvgt"
+#include "fh_camera.nvgt"
+#include "fh_buffer.nvgt"
+
+sound_manager audio;
+weapon_library weapons;
+buffer_set buffers;
+world_map@ map;
+fh_game@ game;
+fh_player@ player;
+int failures = 0;
+
+void check(const string&in what, bool ok) {
+	println((ok ? "  ok   " : "  FAIL ") + what);
+	if (!ok) failures++;
+}
+
+void tick(int64 milliseconds) {
+	uint64 started = ticks();
+	while (ticks() - started < uint64(milliseconds)) {
+		wait(5);
+		audio.loop();
+		player.loop();
+		game.loop();
+	}
+}
+
+/* Runs the match until a condition holds, or gives up. */
+bool tick_until_up(fh_player@ who, int64 timeout) {
+	uint64 started = ticks();
+	while (ticks() - started < uint64(timeout)) {
+		wait(5);
+		audio.loop();
+		player.loop();
+		game.loop();
+		if (!who.dead) return true;
+	}
+	return false;
+}
+
+bool tick_until_hurt(fh_zombie@ zed, double from, int64 timeout) {
+	uint64 started = ticks();
+	while (ticks() - started < uint64(timeout)) {
+		wait(5);
+		audio.loop();
+		player.loop();
+		game.loop();
+		if (zed.dead or zed.hp < from) return true;
+	}
+	return false;
+}
+
+/* Somewhere solid within a tile or two of a point, so a body can be stood
+ * beside another one without being put inside a wall. */
+vector beside(double x, double y, double z) {
+	int[] dx = { 1, -1, 0, 0 };
+	int[] dy = { 0, 0, 1, -1 };
+	for (uint i = 0; i < dx.length(); i++) {
+		int cx = fh_trunc(x) + dx[i], cy = fh_trunc(y) + dy[i];
+		if (map.is_unwalkable_cell(cx, cy, fh_trunc(z))) continue;
+		return vector(float(cx), float(cy), float(fh_trunc(z)));
+	}
+	return vector(float(fh_trunc(x)), float(fh_trunc(y)), float(fh_trunc(z)));
+}
+
+void main() {
+	if (!directory_exists("data")) chdir("..");
+	show_window("Final Hour bot test");
+	audio.init(false);
+	audio.set_category_volume(CAT_MUSIC, 0);
+	audio.set_category_volume(CAT_AMBIENCE, 0);
+	weapons.load_all(audio);
+
+	map_loader loader;
+	@map = loader.load("maps/offline.map", audio);
+	if (@map == null) {
+		println("MAP LOAD FAILED: " + loader.error);
+		return;
+	}
+	fh_player human;
+	@player = human;
+	player.configure(map, audio, "you");
+	fh_camera camera;
+	camera.configure(map, audio);
+	fh_game g;
+	@game = g;
+	game.configure(map, audio, weapons, player, buffers);
+	camera.set_focus(player);
+
+	// --- they turn up -------------------------------------------------------
+	game.teammates = MAX_TEAMMATES;
+	game.start();
+	check("three teammates were dealt in", game.bots.length() == 3);
+	check("and they are in the combatants list with you", game.combatants.length() == 4);
+	check("a match with teammates is not a solo match", !game.solo);
+	if (game.bots.length() != 3) {
+		println("" + (failures + 1) + " CHECK(S) FAILED");
+		return;
+	}
+	println("  the squad: " + game.squad_names());
+
+	bool distinct = true;
+	string[] taken = { player.character.id };
+	bool kitted = true;
+	for (uint i = 0; i < game.bots.length(); i++) {
+		fh_bot@ b = game.bots[i];
+		for (uint t = 0; t < taken.length(); t++) {
+			if (taken[t] == b.character.id) distinct = false;
+		}
+		taken.insert_last(b.character.id);
+		// Each teammate should be holding their own character's weapons, which
+		// is the whole reason the four kits differ.
+		string[] kit = character_loadout(b.character.id);
+		if (b.weapons.length() != kit.length()) kitted = false;
+		else for (uint k = 0; k < kit.length(); k++) {
+			if (b.weapons[k].name.lower() != kit[k].lower()) kitted = false;
+		}
+		println("    " + b.who + " carries " + character_loadout_description(b.character.id));
+	}
+	check("nobody in the match is the same character as anybody else", distinct);
+	check("every teammate is holding their own character's kit", kitted);
+	check("teammates are not the local player, so they never speak to the screen reader", !game.bots[0].is_local);
+
+	// Give everybody enough health that the round curve cannot decide the
+	// outcome of the checks below.
+	player.max_hp = 1000000;
+	player.hp = 1000000;
+	for (uint i = 0; i < game.bots.length(); i++) {
+		game.bots[i].max_hp = 1000000;
+		game.bots[i].hp = 1000000;
+	}
+
+	// --- they fight ---------------------------------------------------------
+	fh_bot@ gunner = game.bots[0];
+	vector spot = beside(gunner.x, gunner.y + 5, gunner.z);
+	game.zombies.resize(0);
+	fh_zombie mark;
+	mark.configure(map, audio, "mark");
+	@mark.game = game;
+	mark.setup(spot.x, spot.y, spot.z, 100000, 30);
+	game.add_zombie(mark);
+	check("a teammate shoots at a zombie it can see", tick_until_hurt(mark, mark.hp, 12000));
+	// Whose shots they were matters as much as that they happened: a teammate's
+	// firing must not be counted against your accuracy. Which teammate got there
+	// first is not fixed - Richtofen's MG34 puts twenty rounds a second downrange
+	// and Takeo's hunting rifle three quarters of one - so this asks about the
+	// squad rather than about whichever of them is bots[0] this run.
+	double squad_shots = 0;
+	for (uint i = 0; i < game.bots.length(); i++) squad_shots += game.bots[i].total_shots;
+	println("    the squad fired " + int(squad_shots) + " rounds; you fired " + int(player.total_shots));
+	check("the shots were the squad's", squad_shots > 0);
+	check("and none of them were counted against your accuracy", player.total_shots == 0);
+
+	// --- and they can be fought back ---------------------------------------
+	// Stand well clear first. A zombie hits whoever is in reach and stops at the
+	// first one, and teammates deploy a tile from the player's own spawn, so
+	// with the human still standing there this would be a test of whether the
+	// human gets hit - which was never in doubt.
+	game.zombies.resize(0);
+	vector clear_of_squad = beside(gunner.x, gunner.y + 6, gunner.z);
+	player.move(clear_of_squad.x, clear_of_squad.y, clear_of_squad.z, false);
+	check("the human is out of reach for this check", get_2d_distance(player.x, player.y, gunner.x, gunner.y) > 2);
+	double before = gunner.hp;
+	fh_zombie biter;
+	biter.configure(map, audio, "biter");
+	@biter.game = game;
+	biter.setup(fh_trunc(gunner.x), fh_trunc(gunner.y), fh_trunc(gunner.z), 100000, 30);
+	game.add_zombie(biter);
+	check("a zombie standing on a teammate hits the teammate", biter.attack() and gunner.hp < before);
+	game.zombies.resize(0);
+
+	// --- going down does not end the match ----------------------------------
+	for (uint i = 0; i < game.bots.length(); i++) game.bots[i].take_damage(10000000);
+	check("all three teammates are down", game.bots[0].dead and game.bots[1].dead and game.bots[2].dead);
+	check("but the match is not over while you are still standing", !game.over and game.started);
+	check("and not everyone is down", !game.everyone_down());
+
+	// --- you pick one up ----------------------------------------------------
+	fh_bot@ fallen = game.bots[0];
+	vector at = beside(fallen.x, fallen.y, fallen.z);
+	player.move(at.x, at.y, at.z, false);
+	game.interact();
+	check("the interact key starts picking up a teammate at your feet", game.reviving_someone);
+	// Walking away drops them. This is the whole cost of a revive: you have to
+	// stand there while the round comes at you.
+	tick(600);
+	vector away = beside(player.x + 6, player.y + 6, player.z);
+	player.move(away.x, away.y, away.z, false);
+	tick(120);
+	check("walking away drops the pickup", !game.reviving_someone);
+	check("and they are still down", fallen.dead);
+	// Now do it properly.
+	player.move(at.x, at.y, at.z, false);
+	game.interact();
+	check("standing with them for the whole revive gets them up", tick_until_up(fallen, int64(REVIVE_DURATION) + 4000));
+	check("and they come back with full health", !fallen.dead and fallen.hp == fallen.max_hp);
+
+	// --- and one picks you up -----------------------------------------------
+	for (uint i = 1; i < game.bots.length(); i++) game.bots[i].revive(true);
+	// Stand where the squad is, so this is a test of whether a teammate will
+	// come and help rather than of how fast it can cross the map.
+	vector near_squad = beside(fallen.x, fallen.y, fallen.z);
+	player.move(near_squad.x, near_squad.y, near_squad.z, false);
+	player.take_damage(10000000);
+	check("you can go down without the match ending, with teammates up", player.dead and !game.over);
+	check("a teammate comes and picks you up", tick_until_up(player, 30000));
+	player.max_hp = 1000000;
+	player.hp = 1000000;
+
+	// --- until nobody is left -----------------------------------------------
+	for (uint i = 0; i < game.bots.length(); i++) game.bots[i].take_damage(10000000);
+	player.take_damage(10000000);
+	check("with everyone down at once, the match is over", game.everyone_down() and game.over);
+
+	// --- and solo is unchanged ----------------------------------------------
+	fh_game solo_game;
+	solo_game.configure(map, audio, weapons, player, buffers);
+	solo_game.teammates = 0;
+	solo_game.start();
+	check("a match with no teammates is a solo match", solo_game.solo);
+	check("and has nobody but you in it", solo_game.combatants.length() == 1 and solo_game.bots.length() == 0);
+	player.take_damage(10000000);
+	check("dying alone still ends the match at once", solo_game.over);
+	solo_game.end();
+
+	if (failures == 0) println("ALL CHECKS PASSED");
+	else println("" + failures + " CHECK(S) FAILED");
+}

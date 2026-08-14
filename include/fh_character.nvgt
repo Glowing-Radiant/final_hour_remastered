@@ -72,6 +72,63 @@ string character_description(const string&in id) {
 	return "";
 }
 
+/* --- what they carry ------------------------------------------------------
+ *
+ * New to this port. The original starts every player with the same knife,
+ * revolver and MP7 whoever they are, which makes the choice of character
+ * purely a matter of whose voice you want in your ear. Here each of the four
+ * brings their own three weapons, in the slot order the game expects: melee,
+ * sidearm, primary.
+ *
+ * The four sets are meant to play differently rather than to rank against each
+ * other, so each is strong somewhere and thin somewhere else. Dempsey carries
+ * the standard issue kit and is the yardstick the other three are balanced
+ * against. Nikolai trades rate of fire for a revolver that stops things.
+ * Richtofen's sidearm is nearly useless and his MG34 empties a seventy five
+ * round belt in under four seconds. Takeo can barely defend himself at a
+ * distance between shots, and answers anything that reaches him with a sword.
+ *
+ * Every weapon named here is a real entry in weapons/, so a typo means a
+ * character starts a slot short rather than crashing; tests/loadout_test.nvgt
+ * checks all four resolve.
+ */
+const string[] LOADOUT_DEMPSEY = { "knife", "m1911", "mp7" };
+const string[] LOADOUT_NIKOLAI = { "knife", "357_magnum_revolver", "sks" };
+const string[] LOADOUT_RICHTOFEN = { "knife", "silenced_beretta", "mg34" };
+const string[] LOADOUT_TAKEO = { "sword", "desert_eagle", "hunting_rifle" };
+/* What anyone without a character carries, which is the original's loadout. */
+const string[] LOADOUT_DEFAULT = { "knife", "357_magnum_revolver", "mp7" };
+
+string[] character_loadout(const string&in id) {
+	if (id == CHARACTER_DEMPSEY) return LOADOUT_DEMPSEY;
+	if (id == CHARACTER_NIKOLAI) return LOADOUT_NIKOLAI;
+	if (id == CHARACTER_RICHTOFEN) return LOADOUT_RICHTOFEN;
+	if (id == CHARACTER_TAKEO) return LOADOUT_TAKEO;
+	return LOADOUT_DEFAULT;
+}
+
+/* How that kit plays, for the character menu. Someone choosing who to be
+ * should be told what it means, not just whose voice they get. */
+string character_loadout_style(const string&in id) {
+	if (id == CHARACTER_DEMPSEY) return "standard issue, and the yardstick the others are balanced against";
+	if (id == CHARACTER_NIKOLAI) return "slower, and hits harder for it";
+	if (id == CHARACTER_RICHTOFEN) return "a belt fed machine gun and almost nothing to fall back on";
+	if (id == CHARACTER_TAKEO) return "patient and lethal at range, with a sword for whatever gets close";
+	return "";
+}
+
+/* "a knife, an m1911 and an mp7", spoken the way the game names weapons
+ * everywhere else: underscores become spaces. */
+string character_loadout_description(const string&in id) {
+	string[] kit = character_loadout(id);
+	string result;
+	for (uint i = 0; i < kit.length(); i++) {
+		if (i > 0) result += (i == kit.length() - 1 ? " and " : ", ");
+		result += kit[i].replace("_", " ");
+	}
+	return result;
+}
+
 /* Picks one at random, which is what the original does: it shuffles the four names
  * and deals one to each player as they join. */
 string random_character_id() {
@@ -90,6 +147,9 @@ class fh_character {
 	string id;
 	string display_name;
 	string sound_path;
+	/* The three weapons this character starts a match with, in slot order:
+	 * melee, sidearm, primary. See character_loadout above. */
+	string[] loadout;
 
 	/* The local player's own character speaks from inside their head; anyone
 	 * else's speaks from where they are standing. Offline only the first case
@@ -114,6 +174,7 @@ class fh_character {
 		id = is_character_id(character_id) ? character_id : random_character_id();
 		display_name = character_display_name(id);
 		sound_path = "characters/" + id;
+		loadout = character_loadout(id);
 		// A fresh timer reads zero elapsed, which would leave a character unable to
 		// say anything for their first five seconds - and a match can easily hand
 		// out a kill inside that. Start the cooldown already spent.

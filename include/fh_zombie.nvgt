@@ -7,6 +7,10 @@
  * movement_time milliseconds, retargeting every check_time. That A* is ported in
  * fh_astar.nvgt rather than using NVGT's built in pathfinder, which has no way to
  * mark a cell impassable.
+ *
+ * The knockback below - bodies thrown by hits heavy enough to move them, and
+ * everything that happens to them on the way down - is new to this port and has
+ * no counterpart in the original. See the block of constants under the imports.
  */
 
 #include "fh_math.nvgt"
@@ -21,6 +25,63 @@
  * rediscovering that the player is still unreachable - and interrupting its own
  * attack to do it. */
 const int64 PLAYER_UNREACHABLE_COOLDOWN = 6000;
+
+/* --- knockback ------------------------------------------------------------
+ *
+ * New to this port. In the original a zombie that is hit stands exactly where
+ * it stood and loses some health; the only thing you hear is the weapon's
+ * impact sound. Here a hit that is heavy for what it lands on takes the thing
+ * off its feet and throws it back along the line of the shot, and everything
+ * that happens on the way - the tiles it crosses, the wall it hits, the body it
+ * bowls into, the drop it goes over, the groaning while it is down and the
+ * shuffle as it gets back up - is a sound at the position it happened.
+ *
+ * "Heavy for what it lands on" is the damage divided by the zombie's full
+ * health, which is the one number in the game that says how much of a thing it
+ * is: 150 hit points at round one, several thousand by round thirty. So the
+ * same magnum that throws a round one shambler the length of a corridor barely
+ * rocks a round twenty one, and none of this has to know what a round is.
+ *
+ * A round one zombie (150 hp) hit by a magnum's average roll of about 1100
+ * takes an impulse of 7.3, which is a little over five tiles. The same roll
+ * against round ten (950 hp) gives 1.2, which is under a tile and so does not
+ * throw at all. That is the intended shape of it: early rounds are physical,
+ * late rounds are a wall you have to shoot through.
+ */
+
+/* Impulse below which a body keeps its feet. */
+const double KNOCKBACK_THRESHOLD = 1.0;
+/* Tiles travelled per unit of the square root of the excess impulse. The root
+ * is what stops a hugely overpowered hit from firing bodies out of the map:
+ * doubling the force does not double the distance. */
+const double KNOCKBACK_TILES_PER_ROOT_IMPULSE = 2.2;
+const double KNOCKBACK_MAX_TILES = 8;
+/* Milliseconds for the first tile of flight, and how much slower the last tile
+ * is than the first. A body that decelerates as it goes reads as thrown rather
+ * than teleported, and spacing the tumbles out is what makes the direction of
+ * travel legible by ear. */
+const double KNOCKBACK_STEP_TIME = 62;
+const double KNOCKBACK_DRAG = 1.7;
+/* How much of a flight is handed on to a body that gets in the way. */
+const double KNOCKBACK_TRANSFER = 0.55;
+/* A body already on the ground cannot be launched again inside this window.
+ * Without it, an automatic weapon at thirteen rounds a second would fire
+ * thirteen grunts and thirteen launches a second at the same corpse. */
+const int64 KNOCKBACK_RELAUNCH_DELAY = 400;
+/* Damage for each tile of flight a body still had left when it hit a wall, and
+ * for each tile it fell. Being thrown into a wall hurts; being thrown off a
+ * gantry hurts more. */
+const double KNOCKBACK_SLAM_DAMAGE_PER_TILE = 12;
+const double KNOCKBACK_FALL_DAMAGE_PER_TILE = 10;
+/* Both bodies in a collision take this, once. */
+const double KNOCKBACK_COLLISION_DAMAGE = 15;
+/* How long a body lies there, before and after the distance it travelled is
+ * added on. */
+const double KNOCKBACK_GETUP_TIME = 1100;
+const double KNOCKBACK_GETUP_PER_TILE = 260;
+/* Something already this far gone takes longer to gather itself up. */
+const double KNOCKBACK_HURT_FRACTION = 0.34;
+const double KNOCKBACK_HURT_GETUP_FACTOR = 1.6;
 
 class fh_zombie : fh_entity {
 	double damage = 30;
@@ -75,6 +136,33 @@ class fh_zombie : fh_entity {
 	private timer capture_repath_timer;
 	private double capture_repath_interval = 1800;
 
+	/* --- being thrown ---------------------------------------------------
+	 *
+	 * See the constants at the top of this file. mass multiplies the health
+	 * based heft below and is the only thing that tells one kind of body from
+	 * another: a hellhound is a lot more dog than a zombie is man.
+	 */
+	double mass = 1.0;
+	/* In the air, and on the ground afterwards. A zombie in either state is out
+	 * of the fight - it does not path, attack, cry on its own schedule or look
+	 * for a target - which is the whole tactical point of throwing it. */
+	bool thrown = false;
+	bool downed = false;
+	private double throw_angle = 0;
+	private int throw_step_x = 0;
+	private int throw_step_y = 0;
+	private double throw_tiles_left = 0;
+	private double launched_tiles = 0;
+	private double throw_power = 0;
+	private timer throw_timer;
+	private timer downed_timer;
+	private timer groan_timer;
+	private double getup_time = KNOCKBACK_GETUP_TIME;
+	private double next_groan = 800;
+	/* Who threw it, so that a body killed by the wall it hits still credits the
+	 * shot that put it there. */
+	private fh_entity@ thrower;
+
 	fh_zombie() {
 		category = CAT_ZOMBIES;
 		max_hp = 150;
@@ -118,10 +206,31 @@ class fh_zombie : fh_entity {
 	 * of affairs while the barricades are still up - the second can be tried
 	 * without scoring everything again.
 	 */
+	/* The living combatant this zombie would most like to reach. With no
+	 * teammates in the match this is always the human, which is what it used to
+	 * be unconditionally; with teammates it is whoever scores best, so a zombie
+	 * goes for the closest and weakest person rather than always walking past a
+	 * bleeding teammate to get to you. */
+	private fh_player@ best_combatant(double&out best_score) const {
+		fh_player@ best = null;
+		best_score = -1;
+		if (@game == null) return null;
+		for (uint i = 0; i < game.combatants.length(); i++) {
+			fh_player@ c = game.combatants[i];
+			if (@c == null or c.dead) continue;
+			double s = target_score(c.x, c.y, c.z, c.hp, true);
+			if (@best != null and s <= best_score) continue;
+			@best = c;
+			best_score = s;
+		}
+		return best;
+	}
+
 	void find_target() {
 		if (@game == null or @map == null) return;
 		if (awaiting_path) return;
-		fh_player@ player = game.player;
+		double player_score = -1;
+		fh_player@ player = best_combatant(player_score);
 		map_window@ best_window = null;
 		double best_window_score = 0;
 		for (uint i = 0; i < map.objects.length(); i++) {
@@ -135,8 +244,6 @@ class fh_zombie : fh_entity {
 				best_window_score = score;
 			}
 		}
-		double player_score = -1;
-		if (@player != null and !player.dead) player_score = target_score(player.x, player.y, player.z, player.hp, true);
 		bool player_first = player_score >= best_window_score and @player != null and !player.dead;
 		// Searching for a route to a player behind a wall that has not been broken
 		// yet costs the pathfinder its full node allowance and finds nothing. Once
@@ -253,15 +360,21 @@ class fh_zombie : fh_entity {
 	/* Swings at whatever is within reach. Returns true if something was hit. */
 	bool attack() {
 		if (dead or @game == null) return false;
-		fh_player@ player = game.player;
-		if (@player != null and !player.dead and !player.weapons_locked) {
-			if (abs(player.x - x) <= range and abs(player.y - y) <= range and fh_trunc(player.z) == fh_trunc(z)) {
-				play_sound(sound_path + "/attack", false, volume);
+		// Whoever is in reach, not only whoever it was heading for: a zombie
+		// walking to the barricade past a teammate takes the swing that is
+		// there. The hit sound is the local player's own, so it is played
+		// directly for them and positionally for anyone else.
+		for (uint i = 0; i < game.combatants.length(); i++) {
+			fh_player@ victim = game.combatants[i];
+			if (@victim == null or victim.dead or victim.weapons_locked) continue;
+			if (abs(victim.x - x) > range or abs(victim.y - y) > range or fh_trunc(victim.z) != fh_trunc(z)) continue;
+			play_sound(sound_path + "/attack", false, volume);
+			if (victim.is_local) {
 				if (@audio != null) audio.play_direct(sound_path + "/hit_player", 100, CAT_SELF);
-				player.take_damage(damage, this);
-				idle_timer.restart();
-				return true;
-			}
+			} else if (@audio != null) audio.play_3d(sound_path + "/hit_player", victim.x, victim.y, victim.z, false, volume, CAT_PLAYERS);
+			victim.take_damage(damage, this);
+			idle_timer.restart();
+			return true;
 		}
 		if (@map != null) {
 			for (uint i = 0; i < map.objects.length(); i++) {
@@ -282,6 +395,15 @@ class fh_zombie : fh_entity {
 		if (dead) return;
 		if (@game != null and game.instakill) amount = hp;
 		play_sound(current_impact_path(), false, 60);
+		apply_damage(amount, source);
+	}
+
+	/* Damage that did not come from a weapon: the wall a thrown body hits, the
+	 * ground it lands on after a drop, the body it bowls into. take_damage() is
+	 * this with the weapon's impact sound and the instakill powerup in front of
+	 * it, so the rules about specimens and dying live here and are shared. */
+	void apply_damage(double amount, fh_entity@ source = null) {
+		if (dead) return;
 		hp -= amount;
 		// A specimen is meant to be brought in alive: it never reaches death()
 		// from gunfire, just bottoms out at the capture threshold and waits for
@@ -330,7 +452,250 @@ class fh_zombie : fh_entity {
 		if (@game != null) game.on_zombie_killed(this, source);
 	}
 
+	/* --- being thrown ---------------------------------------------------- */
+
+	/* How much of a thing this is, for the purpose of being moved by force.
+	 * Health stands in for size because it is the only number that grows with
+	 * the round; see the knockback notes at the top of this file. */
+	double get_heft() const property {
+		double h = max_hp * mass;
+		return h < 1 ? 1 : h;
+	}
+
+	bool get_knocked() const property {
+		return thrown or downed;
+	}
+
+	/* Throws this zombie away from a hit. power is the force behind it, in the
+	 * same units as damage, and angle is the direction it should travel - away
+	 * from the shooter for a bullet, away from the blast for a grenade. Returns
+	 * true if it left its feet.
+	 *
+	 * The throw is horizontal even when the shot that caused it was not. A body
+	 * flung along the ground can be followed by ear; one lofted at whatever
+	 * pitch the player happened to be aiming at cannot, and this is a game
+	 * played by listening. Height still gets into it, but from the map rather
+	 * than from the shot: throw something off a walkway and it falls the rest
+	 * of the way by itself, through fh_entity's own falling.
+	 *
+	 * A corpse is thrown exactly like a live one - that is most of the drama -
+	 * but a captured specimen is not, because it is docile and following you,
+	 * and being knocked across the room would only strand a research mission.
+	 */
+	bool knock_back(double angle, double power, fh_entity@ source = null) {
+		if (removed or captured) return false;
+		double impulse = power / heft;
+		if (impulse <= KNOCKBACK_THRESHOLD) return false;
+		double tiles = sqrt(impulse - KNOCKBACK_THRESHOLD) * KNOCKBACK_TILES_PER_ROOT_IMPULSE;
+		if (tiles < 1) return false;
+		if (tiles > KNOCKBACK_MAX_TILES) tiles = KNOCKBACK_MAX_TILES;
+		if (thrown) {
+			// Already in the air. Another round into it pushes it further along
+			// the flight it is on rather than starting the whole business
+			// again, which under automatic fire would be a wall of grunts.
+			throw_tiles_left += tiles * (1.0 - KNOCKBACK_TRANSFER);
+			if (throw_tiles_left > KNOCKBACK_MAX_TILES) throw_tiles_left = KNOCKBACK_MAX_TILES;
+			return true;
+		}
+		if (downed and downed_timer.elapsed < KNOCKBACK_RELAUNCH_DELAY) {
+			// Still on the floor from the last one. Keep it there rather than
+			// launching it again; a body under sustained fire should stay down.
+			getup_time += KNOCKBACK_GETUP_PER_TILE;
+			return true;
+		}
+		launch(angle, tiles, power, source);
+		return true;
+	}
+
+	private void launch(double angle, double tiles, double power, fh_entity@ source) {
+		throw_angle = wrap_angle(angle);
+		// Bodies travel the same eight-way grid everything else in the game
+		// moves on, so a throw ends on a whole tile and the pathfinder can pick
+		// the zombie up again from wherever it lands.
+		double snapped = snap_angle(throw_angle, 45);
+		throw_step_x = int(round(sin(radians(snapped)), 0));
+		throw_step_y = int(round(cos(radians(snapped)), 0));
+		throw_tiles_left = tiles;
+		launched_tiles = tiles;
+		throw_power = power;
+		@thrower = source;
+		thrown = true;
+		downed = false;
+		clear_target();
+		throw_timer.restart();
+		// Knocked onto its back, still facing whatever hit it.
+		hfacing = wrap_angle(throw_angle + 180);
+		// The grunt comes from where it was standing, because it is off its
+		// feet before it is out of the way.
+		play_sound(sound_path + "/attack", false, volume, 0, 0, 0, random(76, 88));
+	}
+
+	/* A thrown body slows as it goes, so the last tile of a long throw is a
+	 * slide rather than a flight. */
+	private double step_time() const {
+		if (launched_tiles <= 0) return KNOCKBACK_STEP_TIME;
+		double travelled = (launched_tiles - throw_tiles_left) / launched_tiles;
+		if (travelled < 0) travelled = 0;
+		if (travelled > 1) travelled = 1;
+		return KNOCKBACK_STEP_TIME * (1.0 + travelled * KNOCKBACK_DRAG);
+	}
+
+	private void advance_throw() {
+		if (throw_timer.elapsed < int64(step_time())) return;
+		throw_timer.restart();
+		if (@map == null) {
+			land();
+			return;
+		}
+		double nx = x + throw_step_x, ny = y + throw_step_y;
+		// Nothing to hit at the edge of the world, so it simply stops there
+		// rather than cracking off a wall that is not present.
+		if (!map.in_bounds(nx, ny, z)) {
+			slam_into("", nx, ny);
+			return;
+		}
+		string destination = map.get_tile_at(nx, ny, z);
+		// Air is not solid: a body thrown over an edge goes over it. Nothing at
+		// all is, because that is the outside of the map.
+		if (destination.starts_with("wall") or destination.is_empty()) {
+			slam_into(destination, nx, ny);
+			return;
+		}
+		fh_zombie@ other = @game == null ? null : game.zombie_in_cell(fh_trunc(nx), fh_trunc(ny), fh_trunc(z));
+		if (@other != null and other !is this) {
+			collide_with(other, nx, ny);
+			return;
+		}
+		// Moved without a footstep: this is not walking. The tumble below is
+		// the same tile's sound at a weight that says so.
+		move(nx, ny, z, false);
+		body_sound(random(56, 72));
+		throw_tiles_left -= 1;
+		// Gravity has it now; the rest of the drop happens in advance_downed().
+		if (falling) {
+			go_down();
+			return;
+		}
+		if (throw_tiles_left <= 0) land();
+	}
+
+	/* The end of a throw that ran out of room. The wall gets exactly the sound
+	 * walking into it would make, because that is what tells the player what
+	 * the body just hit, and the body takes the rest of its flight as damage.
+	 */
+	private void slam_into(const string&in wall_tile, double against_x, double against_y) {
+		if (!wall_tile.is_empty()) play_sound("walls/" + wall_tile + ".ogg", false, volume, against_x - x, against_y - y, 1);
+		double slam = throw_tiles_left * KNOCKBACK_SLAM_DAMAGE_PER_TILE;
+		land();
+		if (slam > 0) apply_damage(slam, thrower);
+	}
+
+	/* Two bodies at speed. The one in the air keeps some of its flight and
+	 * hands the rest on, which is how a shotgun clears a doorway. */
+	private void collide_with(fh_zombie@ other, double at_x, double at_y) {
+		double passed = throw_power * KNOCKBACK_TRANSFER;
+		play_sound("walls/wallperson.ogg", false, volume, at_x - x, at_y - y, 0);
+		other.knock_back(throw_angle, passed, thrower);
+		other.apply_damage(KNOCKBACK_COLLISION_DAMAGE, thrower);
+		land();
+		apply_damage(KNOCKBACK_COLLISION_DAMAGE, thrower);
+	}
+
+	private void land() {
+		play_sound("foley/fall/end.ogg", false, volume, 0, 0, -1, random(68, 84));
+		body_sound(random(44, 58));
+		go_down();
+	}
+
+	private void go_down() {
+		thrown = false;
+		downed = true;
+		downed_timer.restart();
+		groan_timer.restart();
+		next_groan = random(500, 1200);
+		getup_time = KNOCKBACK_GETUP_TIME + launched_tiles * KNOCKBACK_GETUP_PER_TILE;
+		if (max_hp > 0 and hp / max_hp < KNOCKBACK_HURT_FRACTION) getup_time *= KNOCKBACK_HURT_GETUP_FACTOR;
+		// A corpse's removal grace starts when it comes to rest, not when it
+		// died, or a body thrown across a room would vanish in mid air.
+		if (dead) death_timer.restart();
+	}
+
+	private void advance_downed() {
+		// A body thrown over an edge falls the rest of the way before it can
+		// think about getting up. That is fh_entity's own falling - the start
+		// and end sounds, the tumbling facing, a tile at a time - which the
+		// ordinary zombie loop never runs, because a zombie that is walking has
+		// no business leaving the ground.
+		if (@map != null) fh_entity::loop();
+		if (falling) {
+			downed_timer.restart();
+			return;
+		}
+		if (dead) {
+			if (!removed and death_timer.elapsed >= int64(destroy_time)) removed = true;
+			return;
+		}
+		// Winded, from the floor. Quieter and lower than the standing cry, and
+		// coming from ground level, so you can hear both where the body landed
+		// and that it has not finished with you.
+		if (groan_timer.elapsed >= int64(next_groan)) {
+			groan_timer.restart();
+			next_groan = random(700, 1600);
+			play_sound(sound_path + "/amb/", false, volume * 0.7, 0, 0, -1, random(70, 84));
+		}
+		if (downed_timer.elapsed >= int64(getup_time)) rise();
+	}
+
+	/* Back on its feet, and starting again from wherever it was thrown to. */
+	private void rise() {
+		downed = false;
+		launched_tiles = 0;
+		play_sound(sound_path + "/amb/", false, volume, 0, 0, 0, random(88, 96));
+		body_sound(random(70, 84));
+		attack_timer.restart();
+		check_timer.restart();
+		idle_timer.restart();
+		cry_timer.restart();
+		if (!captured) find_target();
+	}
+
+	/* The sound of a body against the ground: the tile's own footstep, pitched
+	 * down far enough to read as weight rather than a step. Using the tile's
+	 * own material is what keeps a body thrown across gravel from sounding like
+	 * one thrown across a wooden floor. */
+	private void body_sound(double pitch) {
+		string t = this.tile;
+		if (t.is_empty()) return;
+		string mode = "run";
+		if (@audio == null or !audio.exists("steps/" + t + "/run")) mode = "walk";
+		play_sound("steps/" + t + "/" + mode, false, volume, 0, 0, -1, pitch);
+	}
+
+	/* The end of a fall. Only a thrown body ever gets here, since a walking
+	 * zombie never steps into air, and it does not land well. */
+	void on_landed() {
+		double drop = fall_distance;
+		play_sound("foley/fall/end.ogg", false, volume, 0, 0, -1, random(62, 78));
+		body_sound(random(42, 56));
+		if (downed) downed_timer.restart();
+		else go_down();
+		if (drop >= 2) apply_damage(drop * KNOCKBACK_FALL_DAMAGE_PER_TILE, thrower);
+	}
+
 	void loop() {
+		// A body in the air is doing nothing else, dead or alive: the drama of
+		// a corpse crossing the room is worth more than reaping it on time, and
+		// go_down() restarts the removal grace when it comes to rest.
+		if (thrown) {
+			advance_throw();
+			return;
+		}
+		// Handles the dead as well, so that a corpse thrown over an edge still
+		// falls, and is still reaped once it has landed.
+		if (downed) {
+			advance_downed();
+			return;
+		}
 		if (dead) {
 			if (!removed and death_timer.elapsed >= int64(destroy_time)) removed = true;
 			return;
@@ -431,6 +796,11 @@ class fh_hellhound : fh_zombie {
 	private timer explode_timer;
 	private bool exploding = false;
 
+	/* How hard the blast throws everything else in range, at one tile. Well
+	 * above anything a weapon produces: a hound going off in a doorway should
+	 * empty it. */
+	double explode_force = 2600;
+
 	fh_hellhound() {
 		sound_path = "entities/hellhound";
 		points_reward = 500;
@@ -438,6 +808,9 @@ class fh_hellhound : fh_zombie {
 		powerup_chance = 10;
 		destroy_time = 8000;
 		range = 3;
+		// Four legs of muscle. It takes a great deal more to move one than it
+		// does to move a man, over and above its much larger health.
+		mass = 2.4;
 	}
 
 	void setup(double x, double y, double z, double hp, double damage) {
@@ -463,9 +836,24 @@ class fh_hellhound : fh_zombie {
 		exploded = true;
 		if (@audio != null) audio.play_unbound(sound_path + "/explode.ogg", x, y, z, 100, CAT_ZOMBIES);
 		if (@game == null) return;
-		fh_player@ player = game.player;
-		if (@player == null or player.dead) return;
-		if (abs(player.x - x) <= explode_range and abs(player.y - y) <= explode_range) player.take_damage(explode_damage, this);
+		// The blast throws whatever else was closing in, live or dead, without
+		// hurting it - the hound's damage is the player's problem alone, as in
+		// the original. It is often what saves you: shoot the hound in the
+		// doorway and the doorway clears itself.
+		for (uint i = 0; i < game.zombies.length(); i++) {
+			fh_zombie@ zed = game.zombies[i];
+			if (zed is this or zed.removed) continue;
+			double d = get_3d_distance(x, y, z, zed.x, zed.y, zed.z);
+			if (d > explode_range) continue;
+			if (d < 1) d = 1;
+			zed.knock_back(calculate_angle(x, y, zed.x, zed.y), explode_force / d, null);
+		}
+		// And it catches whoever was standing too close, teammates included.
+		for (uint i = 0; i < game.combatants.length(); i++) {
+			fh_player@ victim = game.combatants[i];
+			if (@victim == null or victim.dead) continue;
+			if (abs(victim.x - x) <= explode_range and abs(victim.y - y) <= explode_range) victim.take_damage(explode_damage, this);
+		}
 	}
 
 	void loop() {

@@ -17,6 +17,14 @@
 
 const string GRENADE_SOUNDS = "weapons/Fraggrenade";
 
+/* How hard the blast throws a body standing one tile away, falling off with
+ * distance like the damage does. Far larger than the damage number because the
+ * two are measured against different things: damage is measured against health,
+ * and this is measured against the weight of what it is trying to move. A
+ * grenade will clear a room of early-round zombies and barely rock a late-round
+ * one, which is the whole point of it. See fh_zombie's knockback notes. */
+const double GRENADE_BLAST_FORCE = 2200;
+
 class fh_grenade {
 	world_map@ map;
 	sound_manager@ audio;
@@ -136,6 +144,9 @@ class fh_grenade {
 				if (d > radius) continue;
 				if (d < 1) d = 1;
 				zed.take_damage(abs(damage / d), owner);
+				// And throws them outward from where it went off, so the room
+				// empties audibly in every direction at once.
+				zed.knock_back(calculate_angle(x, y, zed.x, zed.y), GRENADE_BLAST_FORCE / d, owner);
 			}
 		}
 		if (@owner != null and !owner.dead) {

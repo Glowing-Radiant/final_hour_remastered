@@ -23,6 +23,7 @@
 #include "fh_grenade.nvgt"
 #include "fh_character.nvgt"
 #include "fh_missions.nvgt"
+#include "fh_bot.nvgt"
 #include "speech.nvgt"
 
 const int POWERUP_MAX_AMMO = 0;
@@ -53,6 +54,26 @@ const int PATH_NODES_PER_FRAME = 250;
  * ask again on its next check. */
 const uint PATH_QUEUE_LIMIT = 32;
 
+/* --- going down, and being picked back up ---------------------------------
+ *
+ * The original is co-operative, and its rule is the genre's: going down is not
+ * dying. You lie there until a teammate hauls you up, and the match is only
+ * over when there is nobody left standing to do it. Offline, with nobody in the
+ * other three chairs, that rule collapses into "you die, the match ends", which
+ * is what this port did until computer teammates arrived. Now both hold: solo
+ * behaves exactly as it did, and with teammates the match ends when everyone is
+ * down at the same moment.
+ */
+/* How many teammates a match may have. Four chairs, one of them yours. */
+const int MAX_TEAMMATES = 3;
+/* How long picking someone up takes, and how close you have to be. You must
+ * stay there for the whole of it, which is the point: reviving in the open with
+ * a round still coming is a decision, not a keypress. */
+const double REVIVE_DURATION = 3800;
+/* Speed Cola is what you already have for working faster under pressure. */
+const double REVIVE_DURATION_FAST = 2200;
+const double REVIVE_REACH = 1.6;
+
 class fh_game {
 	world_map@ map;
 	sound_manager@ audio;
@@ -64,8 +85,24 @@ class fh_game {
 	bool started = false;
 	bool over = false;
 	/* Solo offline play; kept as a property because several rules in the
-	 * original depend on the player count. */
+	 * original depend on the player count. True when nobody took the other
+	 * chairs, which is what makes quick revive's self-pickup work. */
 	bool solo = true;
+
+	/* Everyone a zombie might go for and a bullet might come from, the human
+	 * first. Bots are fh_player, so nothing that reads this array has to know
+	 * which is which; see fh_bot.nvgt. */
+	fh_player@[] combatants;
+	fh_bot@[] bots;
+	/* How many computer teammates the next match should deal in, 0 to
+	 * MAX_TEAMMATES. Set before start(). */
+	int teammates = 0;
+
+	/* The pickup the human is currently part way through, and how long they
+	 * have been at it. Bots keep their own; see fh_bot::advance_help. */
+	private fh_player@ reviving;
+	private timer reviving_clock;
+	private fh_sound@ reviving_loop;
 
 	int round = 0;
 	double current_zombies = 0;
@@ -123,6 +160,8 @@ class fh_game {
 		@this.buffers = buffers;
 		@player.game = this;
 		@player.library = library;
+		combatants.resize(0);
+		combatants.insert_last(player);
 		searcher.configure(map);
 	}
 
@@ -256,20 +295,97 @@ class fh_game {
 		grenades.resize(0);
 		@armed_grenade = null;
 		clear_path_requests();
+		clear_squad();
 		player.in_match = true;
-		// Deal a character. The original shuffles the four names and gives one to
-		// each player as they join; solo, that is a straight random pick unless the
-		// player has asked for someone in particular.
+		// Deal the characters out. The original shuffles the four names and gives
+		// one to each player as they join; here the human is dealt first, taking
+		// whoever they asked for, and the teammates take from what is left, so no
+		// two people in a match are ever the same character - which matters more
+		// than it used to, now that a character is also a weapon set.
+		string[] deck = shuffled_characters();
+		string mine = preferred_character.is_empty() ? deck[0] : preferred_character;
 		fh_character chosen;
-		chosen.configure(audio, preferred_character.is_empty() ? random_character_id() : preferred_character);
+		chosen.configure(audio, mine);
 		@player.character = chosen;
 		player.reset_to_defaults();
 		vector spawn = map.get_player_spawn();
 		player.move(fh_trunc(spawn.x), fh_trunc(spawn.y), fh_trunc(spawn.z), false);
 		player.face(0, 0, 0);
-		message("You are playing as " + player.character.display_name + ".", "match", true);
+		message("You are playing as " + player.character.display_name + ", carrying " + character_loadout_description(player.character.id) + ".", "match", true);
+		deploy_squad(deck, mine, spawn);
 		setup_round(1);
 		announce_round_start(1, false);
+	}
+
+	/* The four character ids in a random order, so a match does not always deal
+	 * the same three teammates. */
+	private string[] shuffled_characters() {
+		string[] deck = FH_CHARACTER_IDS;
+		for (int i = int(deck.length()) - 1; i > 0; i--) {
+			int j = random(0, i);
+			string tmp = deck[uint(i)];
+			deck[uint(i)] = deck[uint(j)];
+			deck[uint(j)] = tmp;
+		}
+		return deck;
+	}
+
+	/* Fills the other chairs. Teammates spawn on the player's own spawn point,
+	 * which is the only place on any map guaranteed to be somewhere a person can
+	 * stand. */
+	private void deploy_squad(const string[]&in deck, const string&in taken, const vector&in spawn) {
+		int wanted = teammates;
+		if (wanted < 0) wanted = 0;
+		if (wanted > MAX_TEAMMATES) wanted = MAX_TEAMMATES;
+		solo = wanted == 0;
+		if (wanted == 0) return;
+		int dealt = 0;
+		for (uint i = 0; i < deck.length() and dealt < wanted; i++) {
+			if (deck[i] == taken) continue;
+			next_entity_id++;
+			fh_bot b;
+			b.configure(map, audio, "teammate" + next_entity_id);
+			// Spread them out a little so four people do not start inside one
+			// another; anywhere solid within a couple of tiles will do.
+			vector at = nearby_standing_spot(spawn, dealt + 1);
+			b.deploy(this, library, deck[i], at.x, at.y, at.z);
+			bots.insert_last(b);
+			combatants.insert_last(b);
+			dealt++;
+		}
+		message("" + dealt + (dealt == 1 ? " teammate" : " teammates") + " with you: " + squad_names() + ".", "match", false);
+	}
+
+	/* A solid cell within a couple of tiles of a point, or the point itself if
+	 * there is nothing better. */
+	private vector nearby_standing_spot(const vector&in around, int index) {
+		int[] dx = { 1, -1, 0, 0, 1, -1, 1, -1 };
+		int[] dy = { 0, 0, 1, -1, 1, 1, -1, -1 };
+		for (uint attempt = 0; attempt < dx.length(); attempt++) {
+			uint i = uint((index + int(attempt)) % int(dx.length()));
+			int cx = fh_trunc(around.x) + dx[i], cy = fh_trunc(around.y) + dy[i];
+			if (map.is_unwalkable_cell(cx, cy, fh_trunc(around.z))) continue;
+			return vector(float(cx), float(cy), float(fh_trunc(around.z)));
+		}
+		return vector(float(fh_trunc(around.x)), float(fh_trunc(around.y)), float(fh_trunc(around.z)));
+	}
+
+	string squad_names() const {
+		string result;
+		for (uint i = 0; i < bots.length(); i++) {
+			if (i > 0) result += (i == bots.length() - 1 ? " and " : ", ");
+			result += bots[i].who;
+		}
+		return result;
+	}
+
+	private void clear_squad() {
+		cancel_revive(false);
+		for (uint i = 0; i < bots.length(); i++) bots[i].destroy();
+		bots.resize(0);
+		combatants.resize(0);
+		combatants.insert_last(player);
+		solo = true;
 	}
 
 	void end() {
@@ -289,6 +405,7 @@ class fh_game {
 		grenades.resize(0);
 		@armed_grenade = null;
 		player.weapons_locked = true;
+		stand_down_squad();
 	}
 
 	/* A mission's success path, alongside end()'s death/leaving path. Mirrors
@@ -309,6 +426,20 @@ class fh_game {
 		grenades.resize(0);
 		@armed_grenade = null;
 		player.weapons_locked = true;
+		stand_down_squad();
+	}
+
+	/* Takes the teammates out of the fight when the match ends, leaving them in
+	 * the combatants list so the summary below can still read their scores. The
+	 * beacon a downed one was emitting has to stop here, or a body on the floor
+	 * goes on calling for help over the game over sting. */
+	private void stand_down_squad() {
+		cancel_revive(false);
+		for (uint i = 0; i < bots.length(); i++) {
+			bots[i].in_match = false;
+			bots[i].weapons_locked = true;
+			bots[i].destroy();
+		}
 	}
 
 	/* Registers a zombie a mission spawned outside the normal round curve
@@ -404,14 +535,151 @@ class fh_game {
 			// Roughly a third of kills get a remark, a beat later so it does not
 			// land on top of the zombie's death cry. From zomby.ts.
 			if (random(0, 100) <= 35) player.say_after(450, SAY_KILL, VOCAL_KILL_COOLDOWN);
+		} else {
+			// A teammate's kill is a teammate's kill: it counts for them, it is
+			// not worth points to you, and you hear them say so from where they
+			// are standing rather than getting the kill earcon.
+			fh_bot@ shooter = cast<fh_bot>(killer);
+			if (@shooter != null) {
+				shooter.kills += 1;
+				shooter.points += z.points_reward;
+				if (random(0, 100) <= 25) shooter.say_after(450, SAY_KILL, VOCAL_KILL_COOLDOWN);
+			}
 		}
 		randomize_powerup(z.powerup_chance);
 	}
 
 	void on_player_died(fh_player@ p) {
-		message("You just died.", "match", true, "death/other.ogg");
-		// Solo, dying ends the match unless quick revive can bring you back.
-		if (solo and !p.quick_revive) end();
+		if (@p == @player) message("You are down.", "match", true, "death/other.ogg");
+		else message(who(p) + " is down.", "match", true, "death/other.ogg");
+		// Whoever was picking that person up is not any more.
+		if (@reviving == @p) cancel_revive(false);
+		// Solo is unchanged: dying ends the match unless quick revive can bring
+		// you back by yourself.
+		if (solo) {
+			if (!p.quick_revive) end();
+			return;
+		}
+		// With teammates, going down is not dying. The match is over only when
+		// there is nobody left standing to pick anyone up.
+		if (everyone_down()) {
+			message("Everyone is down.", "match", true);
+			end();
+		}
+	}
+
+	bool everyone_down() const {
+		for (uint i = 0; i < combatants.length(); i++) {
+			if (!combatants[i].dead) return false;
+		}
+		return true;
+	}
+
+	string who(fh_player@ p) const {
+		if (@p == null) return "someone";
+		if (@p == @player) return "you";
+		return @p.character != null ? p.character.display_name : p.name;
+	}
+
+	/* --- picking people up ----------------------------------------------- */
+
+	bool within_revive_reach(fh_player@ helper, fh_player@ target) const {
+		if (@helper == null or @target == null) return false;
+		return abs(helper.x - target.x) <= REVIVE_REACH
+			and abs(helper.y - target.y) <= REVIVE_REACH
+			and fh_trunc(helper.z) == fh_trunc(target.z);
+	}
+
+	double revive_duration_for(fh_player@ helper) const {
+		if (@helper != null and helper.speed_cola) return REVIVE_DURATION_FAST;
+		return REVIVE_DURATION;
+	}
+
+	/* The nearest downed teammate somebody could go and help, ignoring whoever
+	 * is asking. Bots use this to decide where to be; it deliberately has no
+	 * range limit, because a teammate that will not cross the map for you is
+	 * not worth having. */
+	fh_player@ nearest_downed(fh_player@ asking) {
+		fh_player@ best = null;
+		double best_distance = 0;
+		for (uint i = 0; i < combatants.length(); i++) {
+			fh_player@ c = combatants[i];
+			if (@c == @asking or !c.dead) continue;
+			double d = get_3d_distance(asking.x, asking.y, asking.z, c.x, c.y, c.z);
+			if (@best != null and d >= best_distance) continue;
+			@best = c;
+			best_distance = d;
+		}
+		return best;
+	}
+
+	/* Starts the human hauling someone up. Returns true if there was anyone in
+	 * reach to start on, so interact() knows not to go looking for a door. */
+	bool begin_revive() {
+		if (player.dead) return false;
+		for (uint i = 0; i < combatants.length(); i++) {
+			fh_player@ c = combatants[i];
+			if (@c == @player or !c.dead or !within_revive_reach(player, c)) continue;
+			if (@reviving == @c) return true;
+			cancel_revive(false);
+			@reviving = c;
+			reviving_clock.restart();
+			if (@audio != null) {
+				audio.play_direct("items/grappler/pull_start.ogg", 80, CAT_SELF);
+				@reviving_loop = audio.play_3d("items/grappler/pull_start.ogg", c.x, c.y, c.z, true, 45, CAT_PLAYERS);
+			}
+			message("Picking " + who(c) + " up. Stay with them.", "match", true);
+			return true;
+		}
+		return false;
+	}
+
+	/* Called every frame while the human is part way through a pickup. Moving
+	 * away from them, or going down yourself, drops it. */
+	private void advance_revive() {
+		if (@reviving == null) return;
+		if (!reviving.dead) {
+			cancel_revive(false);
+			return;
+		}
+		if (player.dead or !within_revive_reach(player, reviving)) {
+			cancel_revive(true);
+			return;
+		}
+		if (reviving_clock.elapsed < int64(revive_duration_for(player))) return;
+		fh_player@ target = reviving;
+		cancel_revive(false);
+		finish_revive(target, player);
+	}
+
+	private void cancel_revive(bool announce) {
+		if (@reviving_loop != null) {
+			reviving_loop.destroy();
+			@reviving_loop = null;
+		}
+		if (@reviving == null) return;
+		if (announce) {
+			if (@audio != null) audio.play_direct("ui/maperror.ogg", 60, CAT_UI);
+			message("You let go of " + who(reviving) + ".", "match", true);
+		}
+		@reviving = null;
+	}
+
+	bool get_reviving_someone() const property {
+		return @reviving != null;
+	}
+
+	/* Puts someone back on their feet. Used by the human's own pickup and by a
+	 * bot's; the helper is only needed for what gets said about it. */
+	void finish_revive(fh_player@ target, fh_player@ helper) {
+		if (@target == null or !target.dead) return;
+		// silent, because the revive timer has nothing to do with this: a
+		// teammate hauling you up bypasses the bleed-out clock entirely.
+		target.revive(true);
+		if (@audio != null) audio.play_unbound("items/grappler/pull_end.ogg", target.x, target.y, target.z, 80, CAT_PLAYERS);
+		if (@target == @player) message(who(helper) + " picked you up.", "match", true, "items/give.ogg");
+		else if (@helper == @player) message("You picked " + who(target) + " up.", "match", true, "items/give.ogg");
+		else message(who(helper) + " picked " + who(target) + " up.", "match", false);
 	}
 
 	/* --- powerups ------------------------------------------------------- */
@@ -447,7 +715,12 @@ class fh_game {
 	void activate_powerup(int kind) {
 		if (kind == POWERUP_MAX_AMMO) {
 			announce_powerup("powerups/maxammo/get.ogg", "Max ammo.");
-			for (uint i = 0; i < player.weapons.length(); i++) player.weapons[i].refill();
+			// Everyone's, not just yours. A powerup that skipped the teammates
+			// would leave them dry through the round it was meant to save.
+			for (uint c = 0; c < combatants.length(); c++) {
+				fh_player@ who = combatants[c];
+				for (uint i = 0; i < who.weapons.length(); i++) who.weapons[i].refill();
+			}
 			return;
 		}
 		if (kind == POWERUP_NUKE) {
@@ -514,8 +787,17 @@ class fh_game {
 	 * everything actually in its way. Range still counts in tiles, so no weapon's
 	 * reach changes. */
 	void resolve_shot(fh_weapon@ w, double angle, double pitch) {
-		if (@w == null) return;
-		double cx = player.x, cy = player.y, cz = player.z;
+		resolve_shot_from(player, w, angle, pitch);
+	}
+
+	/* The same bullet, from whoever fired it. Teammates shoot through here too,
+	 * which is what makes their kills count as theirs and their misses stop at
+	 * the same walls yours do. Note that a shot only ever looks for zombies:
+	 * there is no friendly fire, so a teammate standing between you and the
+	 * horde is cover rather than a liability. */
+	void resolve_shot_from(fh_player@ shooter, fh_weapon@ w, double angle, double pitch) {
+		if (@w == null or @shooter == null) return;
+		double cx = shooter.x, cy = shooter.y, cz = shooter.z;
 		int last_x = 0, last_y = 0, last_z = 0;
 		bool have_last = false;
 		int samples = int(w.range) * 2;
@@ -528,8 +810,16 @@ class fh_game {
 				have_last = true;
 				fh_zombie@ hit = zombie_in_cell(ix, iy, iz);
 				if (@hit != null) {
-					player.total_hits += 1;
-					hit.take_damage(w.roll_damage(), player);
+					shooter.total_hits += 1;
+					double dealt = w.roll_damage();
+					hit.take_damage(dealt, shooter);
+					// The same hit that hurt it may also move it. Whether it
+					// does is down to the weight of the thing against the
+					// weight of the round; see fh_zombie's knockback notes. The
+					// throw follows the line of the shot, so what you hear go
+					// away from you is what you were aiming at - including when
+					// it was already dead when the round arrived.
+					hit.knock_back(angle, dealt, shooter);
 					return;
 				}
 				string tile = map.get_tile_at(ix, iy, iz);
@@ -658,6 +948,8 @@ class fh_game {
 			armed_grenade.throw_it(player.hfacing, player.vfacing);
 			return;
 		}
+		// Someone bleeding at your feet comes before anything you could buy.
+		if (begin_revive()) return;
 		// A mission gets first refusal on the interact key: freeing a survivor,
 		// engaging a lockdown console or subduing a specimen all happen at
 		// places a map's ordinary objects don't occupy, so this never competes
@@ -680,6 +972,14 @@ class fh_game {
 		advance_pathfinding();
 		advance_grenades();
 		expire_powerups();
+		advance_revive();
+		// Teammates get the ordinary player frame - health regeneration, weapon
+		// timers, their character's speech - and then their own turn to think.
+		for (uint i = 0; i < bots.length(); i++) {
+			bots[i].loop();
+			bots[i].think();
+			if (!started) return;
+		}
 		// Reap zombies whose death sound has finished. A zombie's own loop can
 		// kill the player, which ends the match and empties this list, so the
 		// index has to be rechecked after every tick.
@@ -739,7 +1039,13 @@ class fh_game {
 		if (round_phase == 0 and round_timer.elapsed >= int64(round_gap)) {
 			round_phase = 1;
 			round_timer.restart();
-			if (player.dead) player.revive(true);
+			// Anyone still on the floor when the round ends gets up with it.
+			// Without this a teammate nobody reached would stay down for the
+			// rest of the match, and there is no way to earn them back.
+			cancel_revive(false);
+			for (uint i = 0; i < combatants.length(); i++) {
+				if (combatants[i].dead) combatants[i].revive(true);
+			}
 			announce_round_start(round + 1, next_is_dog_round);
 			return;
 		}
@@ -802,7 +1108,26 @@ class fh_game {
 	}
 
 	string describe_stats() const {
-		string who = @player.character != null ? player.character.display_name + ", round " : "Round ";
-		return who + round + ". " + int(player.points) + " points, " + int(player.kills) + " kills, " + int(player.accuracy) + " percent accuracy, " + int(player.hp) + " health.";
+		string name = @player.character != null ? player.character.display_name + ", round " : "Round ";
+		string result = name + round + ". " + int(player.points) + " points, " + int(player.kills) + " kills, " + int(player.accuracy) + " percent accuracy, " + int(player.hp) + " health.";
+		if (bots.length() > 0) result += " " + describe_squad();
+		return result;
+	}
+
+	/* How the teammates are doing, and where. A downed one is also calling for
+	 * help from the floor, so this is the second half of the same information:
+	 * the beacon says where, and this says who and how bad. */
+	string describe_squad() const {
+		if (bots.length() == 0) return "You are on your own.";
+		string result;
+		for (uint i = 0; i < bots.length(); i++) {
+			fh_bot@ b = bots[i];
+			if (i > 0) result += " ";
+			double d = get_3d_distance(player.x, player.y, player.z, b.x, b.y, b.z);
+			result += b.who + ": ";
+			if (b.dead) result += "down, " + fh_number(d, 0) + " tiles to the " + direction_name(calculate_angle(player.x, player.y, b.x, b.y)) + ".";
+			else result += int(b.hp) + " health, " + int(b.kills) + " kills, " + fh_number(d, 0) + " tiles to the " + direction_name(calculate_angle(player.x, player.y, b.x, b.y)) + ".";
+		}
+		return result;
 	}
 }

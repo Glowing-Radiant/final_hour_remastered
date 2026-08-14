@@ -65,7 +65,9 @@
 			a sniper rifle up on the deck for the lookout it is built for. -->
 		<wallbuy bounds="-9 -9 -6 -4 0 1" weapon_name="m1911" weapon_cost="500" ammo_cost="250"/>
 		<wallbuy bounds="9 9 -6 -4 0 1" weapon_name="mp7" weapon_cost="1000" ammo_cost="500"/>
+		<wallbuy bounds="-9 -9 4 6 0 1" weapon_name="kar98k" weapon_cost="2200" ammo_cost="900"/>
 		<wallbuy bounds="2 4 2 4 7 8" weapon_name="dragunov_sniper" weapon_cost="2000" ammo_cost="900"/>
+		<wallbuy bounds="-4 -2 2 4 7 8" weapon_name="bolt_action_rifle" weapon_cost="1800" ammo_cost="700"/>
 
 		<!-- Names for the places you can stand. -->
 		<zone bounds="-32 32 -32 32 -2 16">open ground around the outpost</zone>

@@ -60,10 +60,15 @@
 
 		<playerSpawn bounds="4 8 -14 -10 0 0"/>
 
-		<!-- Wall buys. -->
+		<!-- Wall buys. The depot's long south room is where you spend the early
+			rounds, so it carries the volume weapons; the office behind the door
+			holds the machine gun. -->
 		<wallbuy bounds="-7 -7 6 8 0 1" weapon_name="m1911" weapon_cost="500" ammo_cost="250"/>
 		<wallbuy bounds="25 25 -10 -8 0 1" weapon_name="mp7" weapon_cost="1000" ammo_cost="500"/>
+		<wallbuy bounds="25 25 -16 -14 0 1" weapon_name="utr45" weapon_cost="1200" ammo_cost="550"/>
+		<wallbuy bounds="10 14 -17 -17 0 1" weapon_name="p90" weapon_cost="1750" ammo_cost="700"/>
 		<wallbuy bounds="0 4 17 17 0 1" weapon_name="ak47" weapon_cost="2500" ammo_cost="1000"/>
+		<wallbuy bounds="-7 -7 -16 -14 0 1" weapon_name="m60" weapon_cost="3000" ammo_cost="1200"/>
 
 		<!-- The power switch and the perk machines it feeds. -->
 		<powerSwitch position="16 14 0" cost="1000"/>

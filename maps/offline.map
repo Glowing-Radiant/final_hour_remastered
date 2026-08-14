@@ -81,13 +81,26 @@
 
 		<playerSpawn bounds="-3 3 -9 -6 0 0"/>
 
-		<!-- Wall buys. Reach is a tile, so these sit on the inside faces. -->
+		<!-- Wall buys. Reach is a tile, so these sit on the inside faces.
+
+			Between them these cover every weapon that is not somebody's starting
+			kit, so the compound is the one map where the whole armoury can be
+			bought. Prices climb with the gun: the south room sells what you can
+			afford in the first few rounds, the catwalk and the utility room hold
+			the rifles and the belt fed weapons, and the utility room is behind a
+			750 point door. -->
 		<wallbuy bounds="-11 -11 -7 -5 0 1" weapon_name="m1911" weapon_cost="500" ammo_cost="250"/>
 		<wallbuy bounds="11 11 -7 -5 0 1" weapon_name="mp7" weapon_cost="1000" ammo_cost="500"/>
 		<wallbuy bounds="-4 -2 -11 -11 0 1" weapon_name="shotgun" weapon_cost="1500" ammo_cost="750"/>
+		<wallbuy bounds="2 4 -11 -11 0 1" weapon_name="utr45" weapon_cost="1200" ammo_cost="550"/>
+		<wallbuy bounds="11 11 -10 -9 0 1" weapon_name="p90" weapon_cost="1750" ammo_cost="700"/>
 		<wallbuy bounds="10 10 -8 -6 4 5" weapon_name="ak47" weapon_cost="2500" ammo_cost="1000"/>
+		<wallbuy bounds="5 7 -6 -6 4 5" weapon_name="bolt_action_rifle" weapon_cost="1800" ammo_cost="700"/>
 		<wallbuy bounds="-11 -11 4 6 0 1" weapon_name="m16" weapon_cost="1300" ammo_cost="600"/>
 		<wallbuy bounds="11 11 4 6 0 1" weapon_name="dragunov_sniper" weapon_cost="2000" ammo_cost="900"/>
+		<wallbuy bounds="-11 -11 8 10 0 1" weapon_name="kar98k" weapon_cost="2200" ammo_cost="900"/>
+		<wallbuy bounds="11 11 8 10 0 1" weapon_name="m60" weapon_cost="3000" ammo_cost="1200"/>
+		<wallbuy bounds="-4 -2 11 11 0 1" weapon_name="m2" weapon_cost="4000" ammo_cost="1500"/>
 
 		<!-- The power switch and the perk machines it feeds. -->
 		<powerSwitch position="0 10 0" cost="1000"/>

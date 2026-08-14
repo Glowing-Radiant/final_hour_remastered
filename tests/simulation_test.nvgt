@@ -88,6 +88,12 @@ void main() {
 	}
 	println("focus set");
 	try {
+		// Pinned rather than dealt at random. Each character now brings their own
+		// three weapons, and firing rates across the four run from three quarters
+		// of a round a second to twenty, so a soak test that took whoever it was
+		// given would report a different accuracy every run for no reason worth
+		// reading. Dempsey carries the kit this port started with.
+		game.preferred_character = CHARACTER_DEMPSEY;
 		game.start();
 	} catch {
 		println("EXCEPTION in start: " + get_exception_info() + " in " + get_exception_function());
@@ -170,7 +176,11 @@ void main() {
 					best = d;
 				}
 			}
-			if (@nearest != null) {
+			// Only fire at something the weapon can actually reach. Blazing away
+			// at a zombie thirty tiles off is a guaranteed miss, and counting
+			// those made the accuracy figure a measure of the weapon's rate of
+			// fire rather than of whether shots connect.
+			if (@nearest != null and best <= player.active_weapon.range) {
 				player.face(calculate_angle(player.x, player.y, nearest.x, nearest.y), 0, 0);
 				player.active_weapon.ammo = player.active_weapon.max_ammo;
 				game.fire(false);
@@ -191,6 +201,10 @@ void main() {
 		}
 	}
 	println("frames=" + frames + " shots=" + shots + " kills=" + int(player.kills) + " points=" + int(player.points) + " hp=" + int(player.hp));
+	// Attempts against rounds that actually left the barrel, so a low accuracy
+	// can be read as either bad shooting or a weapon that will not fire that
+	// fast, rather than being ambiguous between the two.
+	println("  trigger pulls=" + shots + " rounds fired=" + int(player.total_shots) + " hits=" + int(player.total_hits));
 	println("zombies alive=" + game.zombies.length() + " round=" + game.round);
 	println("active sounds=" + audio.active_count);
 	int broken = 0;

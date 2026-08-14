@@ -279,6 +279,7 @@ void options_menu() {
 		m.add_item("Speak your heading after turning: " + (options.get_bool("speak_on_turn", true) ? "on" : "off"), "turn");
 		m.add_item("Message timestamps: " + timestamp_label(), "timestamps");
 		m.add_item("Character: " + character_label(), "character");
+		m.add_item("Computer teammates: " + teammate_label(), "teammates");
 		m.add_item("Volumes", "volumes");
 		m.add_item("Edit the location template", "template");
 		m.add_item("Go back", "back");
@@ -307,6 +308,8 @@ void options_menu() {
 			options.set_number("timestamps", fh_timestamp_mode);
 		} else if (id == "character") {
 			character_menu();
+		} else if (id == "teammates") {
+			teammate_menu();
 		} else if (id == "volumes") {
 			volume_menu();
 		} else if (id == "template") {
@@ -322,6 +325,39 @@ string character_label() {
 	return character_display_name(chosen);
 }
 
+int teammate_count() {
+	int n = int(options.get_number("teammates", 0));
+	if (n < 0) return 0;
+	if (n > MAX_TEAMMATES) return MAX_TEAMMATES;
+	return n;
+}
+
+string teammate_label() {
+	int n = teammate_count();
+	if (n == 0) return "none, play alone";
+	return "" + n + (n == 1 ? " teammate" : " teammates");
+}
+
+/* How many of the other three chairs to fill. The characters not taken by the
+ * player are dealt out to them, so the number chosen here is also how many of
+ * the other weapon sets turn up in the match. */
+void teammate_menu() {
+	menu m;
+	style_menu(m);
+	m.intro_text = "Computer teammates. They fight for themselves, they can go down, and you can pick them back up.";
+	m.add_item("None, play alone", "0");
+	for (int i = 1; i <= MAX_TEAMMATES; i++) m.add_item("" + i + (i == 1 ? " teammate" : " teammates"), "" + i);
+	m.add_item("Go back", "__back");
+	m.run();
+	string chosen = m.selected_item_id;
+	if (chosen.is_empty() or chosen == "__back") return;
+	options.set_number("teammates", parse_int(chosen));
+	options.save();
+	speak(teammate_count() == 0
+		? "You will play alone."
+		: "You will play with " + teammate_label() + ".");
+}
+
 /* Lets the player pick who they want to be, or leave it to chance. Choosing
  * plays one of that character's lines, so you can hear who you are getting. */
 void character_menu() {
@@ -331,7 +367,7 @@ void character_menu() {
 	m.add_item("Chosen at random each match", "");
 	for (uint i = 0; i < FH_CHARACTER_IDS.length(); i++) {
 		string id = FH_CHARACTER_IDS[i];
-		m.add_item(character_display_name(id) + ", " + character_description(id), id);
+		m.add_item(character_display_name(id) + ", " + character_description(id) + ". Carries " + character_loadout_description(id) + ": " + character_loadout_style(id), id);
 	}
 	m.add_item("Go back", "__back");
 	m.run();
@@ -537,6 +573,7 @@ void run_match(const string&in map_path, fh_mission@ mission) {
 	fh_gameplay gameplay;
 	gameplay.configure(game, camera, keys, options);
 	game.preferred_character = options.get("character", "");
+	game.teammates = teammate_count();
 
 	// set_focus wires the player's move and turn notifications back to the
 	// camera, so this is all the coupling the two need.

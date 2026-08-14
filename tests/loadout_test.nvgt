@@ -1,0 +1,151 @@
+/* Loadout test: is every weapon in the sound set actually gettable, and does
+ * each character bring their own?
+ *
+ * Two things are easy to get wrong here and neither shows up as a crash. A
+ * character loadout naming a weapon that is not in weapons/ leaves that
+ * character a slot short and says nothing about it. And a weapon with a full
+ * set of sounds and a full set of statistics is still dead data if no map sells
+ * it and no character starts with it - which was true of fourteen of the twenty
+ * before this. So this walks the whole weapon library and insists that every
+ * entry is either in somebody's kit or on somebody's wall.
+ */
+
+#include "fh_math.nvgt"
+#include "fh_audio.nvgt"
+#include "fh_map.nvgt"
+#include "fh_map_loader.nvgt"
+#include "fh_objects.nvgt"
+#include "fh_weapons.nvgt"
+#include "fh_entity.nvgt"
+#include "fh_astar.nvgt"
+#include "fh_zombie.nvgt"
+#include "fh_survivor.nvgt"
+#include "fh_missions.nvgt"
+#include "fh_bot.nvgt"
+#include "fh_game.nvgt"
+#include "fh_camera.nvgt"
+#include "fh_buffer.nvgt"
+
+sound_manager audio;
+weapon_library weapons;
+buffer_set buffers;
+int failures = 0;
+
+void check(const string&in what, bool ok) {
+	println((ok ? "  ok   " : "  FAIL ") + what);
+	if (!ok) failures++;
+}
+
+bool contains(const string[]&in list, const string&in value) {
+	for (uint i = 0; i < list.length(); i++) {
+		if (list[i].lower() == value.lower()) return true;
+	}
+	return false;
+}
+
+void main() {
+	if (!directory_exists("data")) chdir("..");
+	show_window("Final Hour loadout test");
+	audio.init(false);
+	audio.set_category_volume(CAT_MUSIC, 0);
+	audio.set_category_volume(CAT_AMBIENCE, 0);
+	uint loaded = weapons.load_all(audio);
+	println("  " + loaded + " weapon definitions loaded");
+	check("the weapon library is not empty", loaded > 0);
+
+	// --- every definition has the sounds it will ask for --------------------
+	int missing_sounds = 0;
+	for (uint i = 0; i < weapons.names.length(); i++) {
+		weapon_stats@ s = weapons.get(weapons.names[i]);
+		if (@s == null) continue;
+		bool ok = audio.exists(s.sounds_path + "/fire") and audio.exists(s.sounds_path + "/impact");
+		if (!s.melee) ok = ok and audio.exists(s.sounds_path + "/reload") and audio.exists(s.sounds_path + "/dry");
+		if (!ok) {
+			println("    " + weapons.names[i] + " is missing sounds");
+			missing_sounds++;
+		}
+	}
+	check("every weapon has the sounds it fires, hits and reloads with", missing_sounds == 0);
+
+	// --- the four kits ------------------------------------------------------
+	string[] in_a_kit;
+	for (uint i = 0; i < FH_CHARACTER_IDS.length(); i++) {
+		string id = FH_CHARACTER_IDS[i];
+		string[] kit = character_loadout(id);
+		println("  " + character_display_name(id) + ": " + character_loadout_description(id));
+		check(character_display_name(id) + " carries three weapons", kit.length() == 3);
+		bool all_real = true;
+		for (uint k = 0; k < kit.length(); k++) {
+			if (!weapons.exists(kit[k])) {
+				println("    " + kit[k] + " is not a weapon");
+				all_real = false;
+			}
+			if (!contains(in_a_kit, kit[k])) in_a_kit.insert_last(kit[k]);
+		}
+		check("everything " + character_display_name(id) + " carries is a real weapon", all_real);
+		// A kit whose first slot is not melee would leave the character with
+		// nothing to swing at whatever gets past them.
+		weapon_stats@ first = weapons.get(kit[0]);
+		check(character_display_name(id) + "'s first slot is a melee weapon", @first != null and first.melee);
+		check(character_display_name(id) + " has something to say about it", !character_loadout_style(id).is_empty());
+	}
+
+	// The four are meant to play differently, so no two may be the same.
+	bool all_distinct = true;
+	for (uint a = 0; a < FH_CHARACTER_IDS.length(); a++) {
+		for (uint b = a + 1; b < FH_CHARACTER_IDS.length(); b++) {
+			if (character_loadout_description(FH_CHARACTER_IDS[a]) == character_loadout_description(FH_CHARACTER_IDS[b])) all_distinct = false;
+		}
+	}
+	check("no two characters carry the same set", all_distinct);
+
+	// --- a character actually ends up holding their kit ---------------------
+	map_loader loader;
+	world_map@ map = loader.load("maps/offline.map", audio);
+	if (@map == null) {
+		println("MAP LOAD FAILED: " + loader.error);
+		return;
+	}
+	fh_player player;
+	player.configure(map, audio, "you");
+	fh_game game;
+	game.configure(map, audio, weapons, player, buffers);
+	for (uint i = 0; i < FH_CHARACTER_IDS.length(); i++) {
+		string id = FH_CHARACTER_IDS[i];
+		game.preferred_character = id;
+		game.start();
+		string[] kit = character_loadout(id);
+		bool holding = player.weapons.length() == kit.length();
+		for (uint k = 0; k < kit.length() and holding; k++) holding = player.weapons[k].name.lower() == kit[k].lower();
+		check("starting as " + character_display_name(id) + " puts their kit in your hands", holding);
+		check("and you come up holding the sidearm", player.active_slot == 1);
+		game.end();
+	}
+
+	// --- everything is gettable somewhere -----------------------------------
+	string[] on_a_wall;
+	string[]@ map_files = find_files("maps/*.map");
+	for (uint i = 0; i < map_files.length(); i++) {
+		map_loader each;
+		world_map@ m = each.load("maps/" + map_files[i], audio);
+		if (@m == null) continue;
+		for (uint o = 0; o < m.objects.length(); o++) {
+			map_wallbuy@ buy = cast<map_wallbuy>(m.objects[o]);
+			if (@buy == null or buy.weapon_name.is_empty()) continue;
+			if (!contains(on_a_wall, buy.weapon_name)) on_a_wall.insert_last(buy.weapon_name);
+		}
+		m.destroy_objects();
+	}
+	println("  " + in_a_kit.length() + " weapons are somebody's starting kit, " + on_a_wall.length() + " are for sale on a wall");
+	string[] unreachable;
+	for (uint i = 0; i < weapons.names.length(); i++) {
+		string name = weapons.names[i];
+		if (contains(in_a_kit, name) or contains(on_a_wall, name)) continue;
+		unreachable.insert_last(name);
+	}
+	for (uint i = 0; i < unreachable.length(); i++) println("    " + unreachable[i] + " cannot be got hold of anywhere");
+	check("every weapon in the library can be got hold of in a match", unreachable.length() == 0);
+
+	if (failures == 0) println("ALL CHECKS PASSED");
+	else println("" + failures + " CHECK(S) FAILED");
+}
