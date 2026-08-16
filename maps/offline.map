@@ -81,6 +81,15 @@
 
 		<playerSpawn bounds="-3 3 -9 -6 0 0"/>
 
+		<!-- Where supply drops land. Every one of these is somewhere going to
+			costs you: out in the open yard with nothing to put your back to, up
+			the ladder on the catwalk, or through the 750 point door. -->
+		<lootSpawn bounds="18 24 -8 6 0 0"/>
+		<lootSpawn bounds="-24 -18 -10 -2 0 0"/>
+		<lootSpawn bounds="-6 6 -22 -16 0 0"/>
+		<lootSpawn bounds="6 10 -10 -7 4 4"/>
+		<lootSpawn bounds="-6 6 4 8 0 0"/>
+
 		<!-- Wall buys. Reach is a tile, so these sit on the inside faces.
 
 			Between them these cover every weapon that is not somebody's starting

@@ -46,6 +46,37 @@ class fh_gameplay {
 	private int frames = 0;
 	private int last_fps = 0;
 
+	/* --- what is in your other hand ---------------------------------------
+	 *
+	 * The three weapon slots have always had their own keys. Everything else you
+	 * carry - grenades, and the strategic items - used to be reachable only by
+	 * opening the inventory, which meant stopping. Tab, and shift with tab, walk
+	 * a single ring: the weapons, then the grenades, then each item. Landing on a
+	 * weapon draws it; landing on anything else only selects it, and the use key
+	 * is what commits. Pulling a pin should never be something you did by
+	 * pressing tab one time too many.
+	 *
+	 * Empty means a weapon is in hand. GRENADE_ENTRY is the grenades' place in
+	 * the ring; anything else is an item id.
+	 */
+	private string selected;
+
+	/* --- the target lock tone ---------------------------------------------
+	 *
+	 * A tick, for as long as your line of fire is actually on something. It asks
+	 * fh_game the same question the trigger does - see line_of_fire - so it can
+	 * never tell you that you are on a zombie you would in fact miss. The tick
+	 * comes faster and higher the closer the thing is, so it doubles as a range
+	 * readout. Off by way of the options screen for anyone who would rather
+	 * work it out by ear.
+	 */
+	private bool lock_tone = true;
+	private fh_zombie@ locked;
+	private timer lock_clock;
+	private timer lock_check;
+	private double lock_interval = 400;
+	private double lock_range = 0;
+
 	void configure(fh_game@ game, fh_camera@ camera, key_config@ keys, options_store@ options) {
 		@this.game = game;
 		@this.player = game.player;
@@ -55,6 +86,8 @@ class fh_gameplay {
 		@this.buffers = game.buffers;
 		@this.options = options;
 		speak_on_turn = options.get_bool("speak_on_turn", true);
+		lock_tone = options.get_bool("lock_tone", true);
+		if (!lock_tone) drop_lock(false);
 		camera.sonar = options.get_bool("sonar", false);
 		camera.announce_zones = options.get_bool("announce_zones", true);
 	}
@@ -66,11 +99,16 @@ class fh_gameplay {
 		audio.loop();
 		player.loop();
 		game.loop();
-		if (suspended) return;
+		if (suspended) {
+			// Nothing should be ticking in your ear while a menu is open.
+			drop_lock(false);
+			return;
+		}
 		read_modifiers();
 		read_held_keys();
 		read_pressed_keys();
 		read_released_keys();
+		update_lock();
 	}
 
 	private void count_frame() {
@@ -92,8 +130,10 @@ class fh_gameplay {
 		return is_water_tile(player.tile) ? 3.0 : 1.0;
 	}
 
+	/* speed_factor is the running shoes; it is one unless something is making you
+	 * faster or slower. See fh_entity.nvgt. */
 	private bool may_step() const {
-		return player.movement_clock.elapsed >= int64(player.movetime * tile_factor());
+		return player.movement_clock.elapsed >= int64(player.movetime * tile_factor() * player.speed_factor);
 	}
 
 	private bool may_turn() const {
@@ -212,9 +252,14 @@ class fh_gameplay {
 		}
 		if (keys.pressed("fire_weapon")) game.fire(false);
 		if (keys.pressed("reload_weapon")) game.reload();
-		if (key_pressed(KEY_1)) player.switch_weapon(0);
-		if (key_pressed(KEY_2)) player.switch_weapon(1);
-		if (key_pressed(KEY_3)) player.switch_weapon(2);
+		if (key_pressed(KEY_1)) select_weapon_slot(0);
+		if (key_pressed(KEY_2)) select_weapon_slot(1);
+		if (key_pressed(KEY_3)) select_weapon_slot(2);
+		// One key both ways, because shift with tab is not a key a key
+		// configuration file can name; the same arrangement the radar and the
+		// message buffers already use.
+		if (keys.pressed("cycle_item")) cycle_items((keyboard_modifiers & KEYMOD_SHIFT) != 0 ? -1 : 1);
+		if (keys.pressed("use_item")) use_selected();
 		if (keys.pressed("check_ammo")) speak_ammo();
 		if (keys.pressed("check_reserves")) speak_reserves();
 		if (keys.pressed("open_inventory")) open_inventory();
@@ -303,6 +348,151 @@ class fh_gameplay {
 		speak("Pitched to " + int(player.vfacing) + " degrees.");
 	}
 
+	/* --- the item ring --------------------------------------------------- */
+
+	/* What sits between the weapons and the items in the ring. Not an item id,
+	 * because grenades are not an item: they have their own count, their own
+	 * key history and a fuse that starts the moment you commit to one. */
+	private string GRENADE_ENTRY = "*grenade";
+
+	/* The ring, rebuilt each time it is walked. Cheap, and it means an item that
+	 * ran out or a weapon bought off a wall is in the right place immediately. */
+	private string[] ring() {
+		string[] entries;
+		for (uint i = 0; i < player.weapons.length(); i++) entries.insert_last("*weapon" + i);
+		if (player.grenades > 0) entries.insert_last(GRENADE_ENTRY);
+		for (uint i = 0; i < game.items.carried.length(); i++) entries.insert_last(game.items.carried[i]);
+		return entries;
+	}
+
+	private int ring_position(const string&in wanted, const string[]&in entries) const {
+		for (uint i = 0; i < entries.length(); i++) {
+			if (entries[i] == wanted) return int(i);
+		}
+		return -1;
+	}
+
+	private void cycle_items(int direction) {
+		if (player.dead or player.weapons_locked) return;
+		string[] entries = ring();
+		if (entries.length() == 0) {
+			speak("You are carrying nothing.");
+			return;
+		}
+		string current = selected.is_empty() ? "*weapon" + player.active_slot : selected;
+		int at = ring_position(current, entries);
+		// Whatever was selected has gone - the last of an item used up, a weapon
+		// replaced at a wall buy - so start from the top rather than nowhere.
+		if (at < 0) at = direction > 0 ? -1 : 0;
+		int next = (at + direction) % int(entries.length());
+		if (next < 0) next += int(entries.length());
+		select_entry(entries[uint(next)]);
+	}
+
+	/* Number keys pick a weapon directly, and doing so has to take the selection
+	 * off whatever item was in the other hand. */
+	private void select_weapon_slot(int slot) {
+		if (slot < 0 or slot >= int(player.weapons.length())) return;
+		selected = "";
+		player.switch_weapon(slot);
+	}
+
+	private void select_entry(const string&in entry) {
+		if (entry.starts_with("*weapon")) {
+			int slot = int(parse_int(entry.substr(7)));
+			selected = "";
+			// Announced here rather than by switch_weapon, so that cycling reads
+			// the ammunition out too and so that landing back on the weapon
+			// already in hand still says something.
+			player.switch_weapon(slot, false);
+			fh_weapon@ w = player.weapons[uint(slot)];
+			string label = display(w);
+			if (!w.melee) label += ", " + int(w.ammo) + " of " + int(w.max_ammo) + " loaded, " + int(w.reserved_ammo) + " in reserve";
+			speak(label + ".");
+			return;
+		}
+		selected = entry;
+		if (@audio != null) audio.play_direct("menu/move.ogg", 70, CAT_UI);
+		if (entry == GRENADE_ENTRY) {
+			speak("Frag grenades, " + int(player.grenades) + ". Press " + keys.key_name_of("use_item") + " to pull the pin.");
+			return;
+		}
+		speak(game.items.describe(entry) + ". Press " + keys.key_name_of("use_item") + " to use it.");
+	}
+
+	/* Commits to whatever tab left in your other hand. Deliberately a separate
+	 * key from cycling: everything reachable this way is one way or another
+	 * irreversible. */
+	private void use_selected() {
+		if (player.dead or player.weapons_locked) return;
+		if (selected.is_empty()) {
+			audio.play_direct("ui/maperror.ogg", 60, CAT_UI);
+			speak("You have a weapon in hand. Press " + keys.key_name_of("cycle_item") + " to reach your grenades and items.");
+			return;
+		}
+		if (selected == GRENADE_ENTRY) {
+			if (!game.arm_grenade()) {
+				audio.play_direct("ui/maperror.ogg", 60, CAT_UI);
+				speak("You cannot use a grenade right now.");
+				return;
+			}
+			speak("Press " + keys.key_name_of("interact") + " to throw it.", false);
+			// The pin is out and the fuse is burning, so there is nothing left in
+			// that hand to use again.
+			if (player.grenades <= 0) selected = "";
+			return;
+		}
+		string id = selected;
+		if (!game.items.use(id)) {
+			audio.play_direct("ui/maperror.ogg", 60, CAT_UI);
+			return;
+		}
+		if (game.items.count(id) <= 0) selected = "";
+	}
+
+	/* --- the target lock tone -------------------------------------------- */
+
+	private void update_lock() {
+		if (!lock_tone or player.dead or player.weapons_locked) {
+			drop_lock(false);
+			return;
+		}
+		// Tracing the line of fire is a walk down a row of cells, so it is done
+		// on its own clock rather than every frame.
+		if (lock_check.elapsed >= 70) {
+			lock_check.restart();
+			fh_weapon@ w = player.active_weapon;
+			double range = @w != null ? w.range : 10;
+			double distance = 0;
+			fh_zombie@ found = game.line_of_fire(player, range, player.hfacing, player.vfacing, distance);
+			if (@found != null and found.dead) @found = null;
+			if (@found == null) drop_lock(true);
+			else {
+				if (@found !is @locked) {
+					@locked = found;
+					audio.play_direct("ui/lock/acquire.ogg", 55, CAT_UI);
+					lock_clock.force(100000);
+				}
+				lock_range = range < 1 ? 1 : range;
+				// Close and it is a fast, high chatter; out at the edge of the
+				// weapon's reach it is a slow, low one.
+				double nearness = 1.0 - clampd(distance / lock_range, 0, 1);
+				lock_interval = 420 - nearness * 300;
+			}
+		}
+		if (@locked == null) return;
+		if (lock_clock.elapsed < int64(lock_interval)) return;
+		lock_clock.restart();
+		double nearness = 1.0 - clampd(get_3d_distance(player.x, player.y, player.z, locked.x, locked.y, locked.z) / lock_range, 0, 1);
+		audio.play_direct("ui/lock/tick.ogg", 45, CAT_UI, false, 92 + nearness * 26);
+	}
+
+	private void drop_lock(bool announce) {
+		if (@locked == null) return;
+		@locked = null;
+		if (announce and @audio != null) audio.play_direct("ui/lock/lost.ogg", 45, CAT_UI);
+	}
+
 	/* --- readouts ------------------------------------------------------- */
 
 	private void speak_ammo() {
@@ -358,6 +548,11 @@ class fh_gameplay {
 			m.add_item(entry, "weapon" + i);
 		}
 		if (game.grenades_left > 0) m.add_item("Frag grenades, " + game.grenades_left, "grenade");
+		// The strategic items, which choosing here uses immediately - the same
+		// commitment the use key makes, since you had to choose the entry first.
+		for (uint i = 0; i < game.items.carried.length(); i++) {
+			m.add_item(game.items.describe(game.items.carried[i]), "item" + game.items.carried[i]);
+		}
 		for (uint i = 0; i < player.perks.length(); i++) {
 			if (player.perks[i].is_empty()) continue;
 			m.add_item(perk_display_name(player.perks[i]) + ", " + perk_description(player.perks[i]), "perk" + i);
@@ -374,8 +569,13 @@ class fh_gameplay {
 			else speak("Press " + keys.key_name_of("interact") + " to throw it.", false);
 			return;
 		}
+		if (id.starts_with("item")) {
+			game.items.use(id.substr(4));
+			return;
+		}
 		if (id.starts_with("weapon")) {
 			int slot = int(parse_int(id.substr(6)));
+			selected = "";
 			player.switch_weapon(slot);
 		}
 	}

@@ -183,6 +183,10 @@ class sound_manager {
 	private audio_engine@ engine;
 	private reverb3d@ world_reverb;
 	private audio_freeverb_node@ freeverb;
+	/* One low pass filter per muffled category, held so they can be taken back
+	 * out again. See set_muffle below. */
+	private audio_low_pass_filter@[] muffles;
+	private bool muffle_on = false;
 
 	bool init(bool hrtf = true) {
 		@engine = sound_default_engine;
@@ -434,8 +438,51 @@ class sound_manager {
 		}
 	}
 
+	/* --- muffling ---------------------------------------------------------
+	 *
+	 * Puts a low pass filter across everything happening out in the world - other
+	 * people, zombies, the map itself - while leaving your own body, the interface
+	 * and the round announcements alone. This is what a gas mask does to you: the
+	 * mask is over your ears as well as your face, so the thing you gain in
+	 * protection you lose in being able to hear where something is coming from.
+	 *
+	 * The cutoff is deliberately low enough to matter. Most of what tells you a
+	 * zombie is behind you rather than in front of you lives in the top of the
+	 * spectrum, so taking it away is a real cost rather than a cosmetic one.
+	 */
+	void set_muffle(bool on, double cutoff = 900) {
+		if (on == muffle_on) return;
+		muffle_on = on;
+		string[] through = { CAT_PLAYERS, CAT_ZOMBIES, CAT_WORLD, CAT_AMBIENCE };
+		if (!on) {
+			for (uint i = 0; i < through.length(); i++) {
+				mixer@ m = get_category(through[i]);
+				if (@m == null) continue;
+				audio_node_chain@ chain = m.effects_chain;
+				if (@chain == null) continue;
+				for (uint f = 0; f < muffles.length(); f++) chain.remove_node(muffles[f]);
+			}
+			muffles.resize(0);
+			return;
+		}
+		for (uint i = 0; i < through.length(); i++) {
+			mixer@ m = get_category(through[i]);
+			if (@m == null) continue;
+			audio_node_chain@ chain = m.effects_chain;
+			if (@chain == null) continue;
+			audio_low_pass_filter@ f = audio_low_pass_filter(cutoff, 2);
+			if (@f == null or !chain.add_node(f)) continue;
+			muffles.insert_last(f);
+		}
+	}
+
+	bool get_muffled() const property {
+		return muffle_on;
+	}
+
 	/* Stops and forgets everything. Used when leaving a match. */
 	void clear() {
+		set_muffle(false);
 		for (int i = int(active.length()) - 1; i >= 0; i--) {
 			active[i].destroy();
 			active.remove_at(uint(i));

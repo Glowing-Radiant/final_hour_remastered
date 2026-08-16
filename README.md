@@ -91,6 +91,7 @@ nothing else decides whether a bullet hit something.
 | `include/fh_survivor.nvgt` | — | A rescue mission's caged, then following, survivor |
 | `include/fh_bot.nvgt` | — | A computer teammate: an fh_player that plays itself |
 | `include/fh_missions.nvgt` | — | Mission objectives layered on top of the match: rescue, lockdown, research |
+| `include/fh_items.nvgt` | — | The strategic items, and the loot that puts them on the map |
 | `include/fh_buffer.nvgt` | `client/libs/buffer.py` | The message history |
 | `include/fh_keys.nvgt` | `client/libs/keyconfig.py` | Key bindings |
 | `include/fh_options.nvgt` | `client/libs/options.py` | Preferences |
@@ -148,7 +149,19 @@ through and you pay to repair, the power switch, perk machines for Juggernog,
 Quick Revive, Speed Cola and Double Tap Root Beer, and the max ammo, double
 points, instakill, nuke and carpenter powerups.
 
-Grenades, with the pin pulled the moment you select one from the inventory.
+Grenades, with the pin pulled the moment you commit to one.
+
+A tick in your ear while your line of fire is on a zombie, faster and higher the
+closer it is, and off from the options screen. See
+[The target lock tone](#the-target-lock-tone).
+
+Tab and shift with tab walk through everything you are carrying without stopping,
+so grenades and items are not something you have to open a menu for. See
+[Reaching what you carry](#reaching-what-you-carry).
+
+Things worth having lying on the map, calling out to be collected, and eight
+strategic items to do something with once they are yours. See
+[Loot and strategic items](#loot-and-strategic-items).
 
 The four characters — Tank Dempsey, Nikolai Belinski, Doctor Edward Richtofen and
 Takeo Masaki — each with their own voice set and their own weapons. One is dealt to
@@ -355,6 +368,137 @@ floor when a round ends gets up with it, so nobody is lost for good.
 once unless Quick Revive can pick you back up, exactly as before.
 `tests/bot_test.nvgt` checks both halves of that.
 
+## The target lock tone
+
+New to this port. While your line of fire is on a zombie you hear a short tick,
+repeating faster and at a higher pitch the closer the thing is; you get a two note
+rise when you come onto one and a two note fall when you come off. **Target lock
+tone** in the options turns it off, and toggling it plays the cue you just chose so
+the decision is not made blind.
+
+The point of it is that it can never lie to you. Both the tone and the bullet ask
+`fh_game::line_of_fire` the same question, so if it is ticking, a shot fired at
+that moment lands; if it is silent, it does not. It respects everything a bullet
+respects — the weapon in your hands and its range, walls, your pitch, and which of
+two zombies in a row is actually in front. Switch from an MP7 to a knife and things
+across the room stop registering, because the knife would not reach them.
+
+`tests/lockon_test.nvgt` is entirely about that promise, and its last check fires
+a real round to confirm the thing the tone would have been ticking about is the
+thing the round arrives at.
+
+The tick is a generated 55 millisecond blip rather than a recording, for the same
+reason the sonar cues are what they are: this is a heads up display element, not
+something happening in the world, and it needs to sit under a field of zombies
+without competing with any of them. It is traced on its own 70 millisecond clock
+rather than every frame, since walking a line of cells is not free.
+
+## Reaching what you carry
+
+The three weapon slots have always had their own number keys. Everything else —
+grenades, and now the items — was reachable only by opening the inventory, which
+means standing still with a menu open while a round comes at you.
+
+**Tab** moves forward through a single ring and **shift with tab** moves back:
+your weapons in slot order, then your grenades, then each item you are carrying.
+Shift rather than a second binding because shift with tab is not something a key
+configuration file can name, which is the same arrangement the radar and the
+message buffers already use.
+
+Landing on a weapon draws it, and reads out its magazine and reserve rather than
+just its name. Landing on anything else only *chooses* it — **U** is what commits.
+That split is deliberate: everything reachable this way is irreversible in one way
+or another, and pulling a grenade pin should never be something you did by pressing
+tab one time too many. The ring is rebuilt each time it is walked, so an item you
+just used up or a weapon you just bought off a wall is in the right place at once.
+
+The inventory menu still works, still lists everything, and now uses an item if you
+choose one there.
+
+## Loot and strategic items
+
+New to this port. The original has grenades and nothing else you carry, and nothing
+at all lying on the ground.
+
+### Finding it
+
+Loot appears two ways. About one zombie in twenty leaves something where it fell,
+and a supply drop lands somewhere on the map every fifty five to a hundred and five
+seconds regardless, so a cautious player who is not killing much still finds things.
+Maps say where supply drops belong with `<lootSpawn/>`; a map that does not gets a
+walkable spot six to sixteen tiles from the player instead.
+
+Each drop loops a beacon, and the beacon's **pitch** says which of the eight items
+it is — they are spaced eight percent apart across the set, far enough to name by
+ear. Over its last thirty seconds the beacon fades, which is the only warning you
+get that walking over there is about to have been a wasted trip; after two and a
+half minutes it is gone. At most four are on the ground at once, so a long match
+never becomes a field of beacons.
+
+Walking onto one picks it up. There is no key for this on purpose: you found it by
+ear and crossed a room full of zombies to get to it, and that was the interaction.
+
+### Using it
+
+You may carry three of any one thing. Tab to it, press **U**.
+
+Two of them happen at once and are gone. The rest run for a while and then wear
+off, with a sound to tell you; using a second of something already running renews
+its clock rather than stacking the effect, which is the sane reading of two gas
+masks. **Match statistics** reads out what is running and how long each has left.
+
+| Item | What it does | What it costs you |
+| --- | --- | --- |
+| First aid kit | Back to full health, instantly | Nothing; it is the safe one |
+| Grenade pouch | Two more frags, instantly | Nothing |
+| Running shoes, 45 s | A step takes 70% as long | Nothing but the forty five seconds |
+| Gas mask, 60 s | 45% of all incoming damage never lands | A low pass filter across everything outside your own body — you can hear that something is there, not where |
+| Camouflage fatigues, 40 s | Zombies score you at a fifth of your usual appeal and mostly go for somebody, or something, else | Anything already on top of you still swings |
+| Wind up chattering teeth | Dropped at your feet; the horde comes for the noise until they break it | It is dropped **at your feet**, so the first thing you must do is leave |
+| Rabbit's foot, 60 s | Kills are four times as likely to drop a powerup | Does nothing whatever to help you fight |
+| Demonic scroll, 30 s | An aura four tiles across that nothing can walk into; bodies caught inside are shouldered back out of it, struggling audibly | Thirty seconds, and it is the rarest drop |
+
+### How they are wired in
+
+The interesting part is what is *not* here. `fh_items.nvgt` never reaches into the
+damage calculation, the movement clock or the zombie's target scoring. Instead
+`fh_player` carries four plain numbers — `damage_resistance`, `speed_factor`,
+`target_appeal` and `luck` — and an item sets one of them; the code that already
+cared about damage, movement, targeting or powerup drops reads it and behaves
+accordingly. Nothing in the damage path knows what a gas mask is.
+
+Two items cannot be expressed that way, and each got the smallest thing that would
+work:
+
+- **The scroll's aura** is one number on `fh_game` and one question,
+  `inside_aura`, that a zombie asks before each step. A body trying to get in
+  loses the step and leans on it; one already inside is walked back out a tile at a
+  time. Either way the step is spent, so the aura slows a horde down as well as
+  holding it off.
+- **The noisemaker** is a `map_window` subclass with the map painting taken out.
+  Zombies already know how to notice a nearby, weak, breakable thing, walk to it
+  and hit it until it stops, which is exactly what should happen to a wind up toy
+  in a room full of zombies — so rather than teach the AI a third kind of target,
+  the toy is one of the kind it already understands. All `fh_zombie` gained is one
+  term in its window scoring, `appeal_bonus`, which is zero for every barricade in
+  the game and large for a chattering toy within fourteen tiles. Dropping one, and
+  putting the fatigues on, both make every zombie within twenty two tiles choose a
+  target again, or neither would do anything for the thirteen seconds until the
+  next scheduled retarget.
+
+The gas mask's muffle is a real `audio_low_pass_filter` inserted into the effects
+chain of the players, zombies, world and ambience mixers, and deliberately not the
+interface or your own body: the mask is over your ears, not over the game. The
+cutoff is 900 Hz, which is low enough to matter, because most of what tells you a
+zombie is behind you rather than in front of you lives above it. The filter comes
+back out when the mask wears off, when the match ends, and when you leave.
+
+`tests/items_test.nvgt` covers all of it, and two checks go past the bookkeeping to
+the consequence: the mask by taking a hundred points of damage and counting what
+actually landed (fifty five), and the scroll by putting a zombie two tiles away and
+watching where it ends up (four tiles away, and still alive, because an aura is not
+a weapon).
+
 ## Deliberate differences from the original
 
 Every one of these is commented at the point where it happens.
@@ -513,6 +657,12 @@ Three additions to the syntax, all backwards compatible:
   default twenty four arriving as fast as the spawns can produce them. This is
   what makes a map you can stand and study.
 
+- `<lootSpawn bounds=".."/>` names an area where the match's periodic supply drops
+  may land. A map with none of these still gets drops — `fh_items` finds a walkable
+  spot a walk away from the player instead — so this is about putting loot
+  somewhere worth going rather than merely somewhere reachable. The compound's five
+  are all out in the open yard, up the ladder, or behind the 750 point door.
+
 Three further additions, for missions (see below), equally backwards compatible
 since an old loader ignores elements it does not recognise:
 
@@ -589,6 +739,21 @@ fifteen seconds.
 
 `shooting_test.nvgt` sweeps hit detection across angles and distances.
 `pathfinding_test.nvgt` times reachable, unreachable and long routes.
+
+`items_test.nvgt` walks the whole item system: the catalogue, what the bag will
+hold, a drop being walked onto and picked up with no key pressed, each item setting
+the one number it is supposed to set and putting it back when it wears off, a
+hundred points of damage arriving through a gas mask as fifty five, a zombie caught
+inside the demonic scroll's aura being shouldered back out of it, and a zombie
+beside a wind up noisemaker going for the toy instead of the person — then hitting
+it until it breaks and losing interest once it has. It takes about fifteen seconds.
+
+`lockon_test.nvgt` is about one promise: that the target lock tone never tells you
+something a shot would not. It checks that the line of fire finds what is in front
+of you and nothing that is off to the side, behind you, past the weapon's range,
+below your pitch or through a wall, that the nearer of two in a row is the one that
+is locked, and finally fires a real round to confirm the thing the tone would have
+been ticking about is the thing the round arrives at. It is instant.
 
 `loadout_test.nvgt` checks that every weapon definition has the sounds it will
 ask for, that all four character kits name real weapons and start with a melee

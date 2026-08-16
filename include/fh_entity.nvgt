@@ -225,6 +225,25 @@ class fh_player : fh_entity {
 	 * rather than every frame; player.ts calls this reload_voice. */
 	private bool reload_voice = true;
 
+	/* --- what the strategic items do to you -------------------------------
+	 *
+	 * New to this port. These four are the whole interface between fh_items.nvgt
+	 * and the rest of the game: an item switches one of them on and the code that
+	 * already cared about the thing in question reads it. Nothing here knows what
+	 * a gas mask is, and fh_items does not have to reach into the damage
+	 * calculation, the zombie's target scoring or the movement clock to make one
+	 * work. The values below are the "nothing is on" ones.
+	 */
+	/* Fraction of incoming damage that never lands, from the gas mask. */
+	double damage_resistance = 0;
+	/* Multiplies how long a step takes, so below one is faster. Running shoes. */
+	double speed_factor = 1.0;
+	/* How interesting this person looks to a zombie choosing a target, from the
+	 * camouflage; see target_score in fh_zombie.nvgt. */
+	double target_appeal = 1.0;
+	/* Multiplies the chance a kill drops a powerup, from the rabbit's foot. */
+	double luck = 1.0;
+
 	string[] perks = { "", "", "", "" };
 	bool juggernog = false;
 	bool quick_revive = false;
@@ -338,6 +357,10 @@ class fh_player : fh_entity {
 		total_shots = 0;
 		total_hits = 0;
 		grenades = 2;
+		damage_resistance = 0;
+		speed_factor = 1.0;
+		target_appeal = 1.0;
+		luck = 1.0;
 		revive_time = 60000;
 		revivable_announced = true;
 		stop_low_health();
@@ -362,7 +385,10 @@ class fh_player : fh_entity {
 		return -1;
 	}
 
-	bool switch_weapon(int slot) {
+	/* announce is false when the caller is going to say something fuller itself,
+	 * which is what cycling through the items with tab does: it reads out the
+	 * weapon and its ammunition together rather than just the name. */
+	bool switch_weapon(int slot, bool announce = true) {
 		if (weapons_locked or slot < 0 or slot >= int(weapons.length())) return false;
 		if (slot == active_slot) return false;
 		active_slot = slot;
@@ -373,7 +399,7 @@ class fh_player : fh_entity {
 			if (!is_local) play_sound("weapons/" + w.name + "/draw", false, 80);
 			else {
 				if (@audio != null) audio.play_direct("weapons/" + w.name + "/draw", 100, CAT_SELF);
-				speak(@library != null ? library.display_name(w.name) : w.name);
+				if (announce) speak(@library != null ? library.display_name(w.name) : w.name);
 			}
 		}
 		return true;
@@ -500,6 +526,9 @@ class fh_player : fh_entity {
 
 	void take_damage(double amount, fh_entity@ source = null) {
 		if (dead or !in_match) return;
+		// The gas mask takes its share before anything else sees the number, so it
+		// works against zombies, grenades, hounds and the ground alike.
+		if (damage_resistance > 0) amount *= 1.0 - damage_resistance;
 		set_hp(hp - amount, source);
 	}
 

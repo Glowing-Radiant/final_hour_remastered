@@ -40,5 +40,7 @@
     "v":"speak_zone",
     "`":"export_buffers",
     "f6": "toggle_beacons",
-    "g": "voice_chat"
+    "g": "voice_chat",
+    "tab": "cycle_item",
+    "u": "use_item"
 }

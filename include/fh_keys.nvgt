@@ -137,6 +137,8 @@ string action_description(const string&in action) {
 	if (action == "check_ammo") return "Check loaded ammo";
 	if (action == "check_reserves") return "Check ammo reserves";
 	if (action == "interact") return "Interact";
+	if (action == "cycle_item") return "Next item, with shift for the previous one";
+	if (action == "use_item") return "Use the selected item";
 	if (action == "open_inventory") return "Open inventory";
 	if (action == "check_health") return "Check health";
 	if (action == "check_stats") return "Check match statistics";

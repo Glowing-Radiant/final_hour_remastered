@@ -1,0 +1,864 @@
+/* fh_items.nvgt - the strategic items, and the loot that puts them on the map.
+ *
+ * New to this port; there is no original-source equivalent. The original has
+ * grenades and nothing else you carry, and nothing at all lying on the ground.
+ *
+ * Three things live here, and they are deliberately separate:
+ *
+ *   - a catalogue of what the items are and what they do (fh_item_kind), which
+ *     is data and knows nothing about the match;
+ *   - a loot field (fh_loot), which is items lying on the map calling out to be
+ *     collected;
+ *   - a bag (fh_items), which is what the player is carrying, what is currently
+ *     running, and how long it has left.
+ *
+ * How an item reaches the rest of the game matters more than any of it. Nothing
+ * in this file reaches into the damage calculation, the zombie's target scoring
+ * or the movement clock. Instead fh_player carries four numbers - resistance,
+ * speed, appeal, luck - and an item sets one of them; the code that already
+ * cared about damage, movement or targeting reads it and behaves accordingly.
+ * The two items that cannot be expressed that way, the demonic scroll's aura and
+ * the noisemaker, go through fh_game and through map_decoy below respectively.
+ *
+ * The noisemaker is worth a note. It is a wind up toy that chatters, and the
+ * whole point of it is that the horde goes for it instead of you. Rather than
+ * teaching the zombies about a third kind of target, it is a map_window subclass
+ * with the painting taken out: zombies already know how to notice a nearby,
+ * weak, breakable thing, walk to it and hit it until it stops, which is exactly
+ * what should happen to a wind up toy in a room full of zombies.
+ *
+ * fh_game@ is referenced here by name only, the same way fh_zombie.nvgt and
+ * fh_missions.nvgt already do: whatever top level script pulls both files into
+ * one build sees both classes regardless of include order.
+ */
+
+#include "fh_math.nvgt"
+#include "fh_map.nvgt"
+#include "fh_audio.nvgt"
+#include "fh_objects.nvgt"
+#include "fh_entity.nvgt"
+#include "fh_zombie.nvgt"
+#include "speech.nvgt"
+
+const string ITEM_GAS_MASK = "gas_mask";
+const string ITEM_RUNNING_SHOES = "running_shoes";
+const string ITEM_CAMOUFLAGE = "camouflage";
+const string ITEM_DEMONIC_SCROLL = "demonic_scroll";
+const string ITEM_FIRST_AID_KIT = "first_aid_kit";
+const string ITEM_GRENADE_POUCH = "grenade_pouch";
+const string ITEM_NOISEMAKER = "noisemaker";
+const string ITEM_RABBITS_FOOT = "rabbits_foot";
+
+/* In the order they are cycled through and, since the ground beacon's pitch is
+ * taken from the position in this list, also the order of the pitches you will
+ * learn to tell apart. */
+const string[] FH_ITEM_IDS = {
+	ITEM_FIRST_AID_KIT,
+	ITEM_GRENADE_POUCH,
+	ITEM_RUNNING_SHOES,
+	ITEM_GAS_MASK,
+	ITEM_CAMOUFLAGE,
+	ITEM_NOISEMAKER,
+	ITEM_RABBITS_FOOT,
+	ITEM_DEMONIC_SCROLL
+};
+
+/* How many of one thing you may carry. Small on purpose: an item you are sitting
+ * on ten of is not a decision. */
+const int ITEM_MAX_CARRY = 3;
+
+/* --- what the items do -----------------------------------------------------
+ *
+ * The numbers below are the balance. Each timed item is meant to be worth
+ * running across a map for and to be gone again before the round is, so the
+ * durations are short enough that using one is a choice about when.
+ */
+/* Gas mask: most of a hit stopped, at the cost of hearing the world through it. */
+const double GAS_MASK_RESISTANCE = 0.45;
+const double GAS_MASK_CUTOFF = 900;
+/* Running shoes: a step takes this much of its usual time. */
+const double RUNNING_SHOES_FACTOR = 0.7;
+/* Camouflage: how interesting you still look to something choosing a target. */
+const double CAMOUFLAGE_APPEAL = 0.2;
+/* Demonic scroll: how far the aura holds them off, in tiles. */
+const double DEMONIC_SCROLL_RADIUS = 4.0;
+/* Rabbit's foot: multiplies the chance a kill drops a powerup. */
+const double RABBITS_FOOT_LUCK = 4.0;
+/* Grenade pouch: how many frags are in one. */
+const double GRENADE_POUCH_COUNT = 2;
+
+/* One item's data. Everything about an item that is not code lives here. */
+class fh_item_kind {
+	string id;
+	string display_name;
+	/* Spoken when you cycle onto it and shown in the inventory: what it does,
+	 * and what it costs you, because every one of these has a cost. */
+	string description;
+	/* False for the things that happen the moment you use them - a medical kit,
+	 * a pouch of grenades - and true for the ones that then run for a while. */
+	bool timed = true;
+	double duration = 45000;
+	/* Relative chance of being the item a drop turns out to be. */
+	double weight = 1.0;
+
+	string get_sounds_path() const property {
+		return "items/" + id;
+	}
+}
+
+/* The catalogue. Built once per match rather than being a global, so that a
+ * test can hold one of its own. */
+class fh_item_catalog {
+	private dictionary kinds;
+	string[] ids;
+
+	void build() {
+		kinds.delete_all();
+		ids.resize(0);
+		add(ITEM_FIRST_AID_KIT, "First aid kit",
+			"patches you up to full health, once", false, 0, 2.2);
+		add(ITEM_GRENADE_POUCH, "Grenade pouch",
+			"" + int(GRENADE_POUCH_COUNT) + " more frag grenades", false, 0, 2.0);
+		add(ITEM_RUNNING_SHOES, "Running shoes",
+			"you move about a third faster while they last", true, 45000, 1.6);
+		add(ITEM_GAS_MASK, "Gas mask",
+			"stops most of the damage that reaches you, but you hear the world muffled through it", true, 60000, 1.4);
+		add(ITEM_CAMOUFLAGE, "Camouflage fatigues",
+			"zombies mostly look for somebody else, though anything already on top of you still swings", true, 40000, 1.2);
+		add(ITEM_NOISEMAKER, "Wind up chattering teeth",
+			"drop it and the horde goes for the noise instead of you, until they have broken it", false, 0, 1.2);
+		add(ITEM_RABBITS_FOOT, "Rabbit's foot",
+			"kills are four times as likely to drop a powerup while you hold it out", true, 60000, 0.9);
+		add(ITEM_DEMONIC_SCROLL, "Demonic scroll",
+			"an aura they cannot push through, so nothing gets within " + int(DEMONIC_SCROLL_RADIUS) + " tiles of you", true, 30000, 0.7);
+	}
+
+	private void add(const string&in id, const string&in name, const string&in description, bool timed, double duration, double weight) {
+		fh_item_kind k;
+		k.id = id;
+		k.display_name = name;
+		k.description = description;
+		k.timed = timed;
+		k.duration = duration;
+		k.weight = weight;
+		kinds.set(id, @k);
+		ids.insert_last(id);
+	}
+
+	fh_item_kind@ get(const string&in id) {
+		fh_item_kind@ k = null;
+		kinds.get(id, @k);
+		return k;
+	}
+
+	string display_name(const string&in id) {
+		fh_item_kind@ k = get(id);
+		return @k == null ? id.replace("_", " ") : k.display_name;
+	}
+
+	/* Picks an item for a drop, weighted, so a scroll is a thing that happens
+	 * to you rather than a thing you expect. */
+	string random_id() {
+		if (ids.length() == 0) return "";
+		double total = 0;
+		for (uint i = 0; i < ids.length(); i++) {
+			fh_item_kind@ k = get(ids[i]);
+			if (@k != null) total += k.weight;
+		}
+		if (total <= 0) return ids[random(0, int(ids.length()) - 1)];
+		double roll = random_float() * total;
+		for (uint i = 0; i < ids.length(); i++) {
+			fh_item_kind@ k = get(ids[i]);
+			if (@k == null) continue;
+			roll -= k.weight;
+			if (roll <= 0) return ids[i];
+		}
+		return ids[ids.length() - 1];
+	}
+}
+
+/* Where an item sits in the beacon pitch order, which is how you tell one
+ * lying on the ground from another before you reach it. */
+int fh_item_index(const string&in id) {
+	for (uint i = 0; i < FH_ITEM_IDS.length(); i++) {
+		if (FH_ITEM_IDS[i] == id) return int(i);
+	}
+	return 0;
+}
+
+/* --- loot lying on the map ------------------------------------------------ */
+
+/* How close you have to be to pick something up. Generous, because you are
+ * finding it by ear. */
+const double LOOT_PICKUP_REACH = 1.4;
+/* How long a drop lies there before it is gone. Long enough to cross a map for,
+ * short enough that a field of forgotten beacons never builds up. */
+const double LOOT_LIFETIME = 150000;
+/* And how long before it goes that the beacon starts fading out. */
+const double LOOT_URGENT_AT = 30000;
+const double LOOT_BEACON_VOLUME = 55;
+
+class fh_loot {
+	world_map@ map;
+	sound_manager@ audio;
+	string item_id;
+	double x = 0, y = 0, z = 0;
+	/* Collected, expired or otherwise finished with; the loot field reaps these
+	 * on its next frame. */
+	bool gone = false;
+
+	private fh_sound@ beacon;
+	private timer life;
+	private double beacon_volume = LOOT_BEACON_VOLUME;
+
+	void configure(world_map@ map, sound_manager@ audio, const string&in item_id) {
+		@this.map = map;
+		@this.audio = audio;
+		this.item_id = item_id;
+	}
+
+	/* Puts it on the ground and starts it calling. The beacon's pitch is taken
+	 * from the item's place in FH_ITEM_IDS, so the eight of them are eight
+	 * recognisable notes rather than one sound you have to walk to before you
+	 * know whether it was worth it. */
+	void place(double nx, double ny, double nz) {
+		x = nx;
+		y = ny;
+		z = nz;
+		life.restart();
+		beacon_volume = LOOT_BEACON_VOLUME;
+		if (@audio == null) return;
+		audio.play_unbound("items/loot/spawn.ogg", x, y, z, 70, CAT_WORLD);
+		sound_off();
+		@beacon = audio.play_3d("items/loot/beacon.ogg", x, y, z, true, beacon_volume, CAT_WORLD, beacon_pitch());
+	}
+
+	private double beacon_pitch() const {
+		// Eight items across a fifth and a half, which is far enough apart to
+		// name by ear and close enough that none of them sounds broken.
+		return 76.0 + fh_item_index(item_id) * 8.0;
+	}
+
+	private void sound_off() {
+		if (@beacon == null) return;
+		beacon.destroy();
+		@beacon = null;
+	}
+
+	bool in_reach(double px, double py, double pz) const {
+		return abs(px - x) <= LOOT_PICKUP_REACH
+			and abs(py - y) <= LOOT_PICKUP_REACH
+			and fh_trunc(pz) == fh_trunc(z);
+	}
+
+	/* Marks it collected. The bag does the actual collecting; this is only the
+	 * sound and the state. */
+	void collect() {
+		if (gone) return;
+		gone = true;
+		sound_off();
+		if (@audio != null) audio.play_direct("items/loot/pickup.ogg", 90, CAT_SELF);
+	}
+
+	void loop() {
+		if (gone) return;
+		if (life.elapsed >= int64(LOOT_LIFETIME)) {
+			gone = true;
+			sound_off();
+			return;
+		}
+		// Over its last half minute the beacon fades, which is the only warning
+		// you get that walking over there is about to have been a wasted trip.
+		int64 left = int64(LOOT_LIFETIME) - life.elapsed;
+		if (left >= int64(LOOT_URGENT_AT)) return;
+		double wanted = LOOT_BEACON_VOLUME * (0.3 + 0.7 * double(left) / LOOT_URGENT_AT);
+		// Only when it has moved enough to be worth touching the audio engine for.
+		if (abs(wanted - beacon_volume) < 2) return;
+		beacon_volume = wanted;
+		if (@beacon != null) beacon.set_volume_percent(beacon_volume);
+	}
+
+	void destroy() {
+		gone = true;
+		sound_off();
+	}
+}
+
+/* --- the noisemaker's decoy ------------------------------------------------
+ *
+ * A map_window with the map painting taken out. See the note at the top of this
+ * file: zombies already know how to notice a nearby breakable thing and hit it
+ * until it stops, so a wind up toy on the floor is one of those rather than a
+ * new idea the AI has to be taught.
+ */
+/* How far a chattering decoy pulls, and how much more interesting than a
+ * person it is inside that. The bonus has to clear the 0.15 a zombie's target
+ * scoring already gives a player for being a player, plus the health term, or
+ * nothing would ever walk away from you to go and hit a toy. */
+const double DECOY_PULL_RADIUS = 14;
+const double DECOY_APPEAL = 0.7;
+
+class map_decoy : map_window {
+	private timer life;
+	double lifetime = 25000;
+	bool finished = false;
+
+	/* See map_window::appeal_bonus, which returns zero: an ordinary barricade is
+	 * only worth going for when it is between you and a person. */
+	double appeal_bonus(double distance) const {
+		if (open or finished or distance > DECOY_PULL_RADIUS) return 0;
+		return DECOY_APPEAL;
+	}
+
+	/* Places it, without touching the map: a window replaces the tile it sits
+	 * in, and a toy on the floor must not. */
+	void deploy(double px, double py, double pz, double health) {
+		area = fh_bounds(px, px, py, py, pz, pz);
+		hp = health;
+		max_hp = health;
+		fix_cost = 0;
+		open = false;
+		underlying_tile = "";
+		ambient_sound = "items/noisemaker/loop.ogg";
+		life.restart();
+		start_ambient(75);
+	}
+
+	void on_hit(double damage) {
+		if (open) return;
+		play_here("walls/wallwood.ogg", 70);
+		hp -= damage;
+		if (hp <= 0) break_open();
+	}
+
+	/* Broken. Deliberately not map_window's version, which would paint a window
+	 * tile into the floor where the toy was standing. */
+	void break_open() {
+		if (open) return;
+		open = true;
+		hp = 0;
+		stop_ambient();
+		play_here("items/noisemaker/break.ogg", 85);
+		finished = true;
+	}
+
+	void fix() {}
+
+	bool on_interact(fh_player@ user, double angle, double pitch) {
+		return false;
+	}
+
+	void loop() {
+		if (finished) return;
+		if (life.elapsed < int64(lifetime)) return;
+		// It winds down rather than breaking, which is a quieter ending and tells
+		// you it is over without sounding like the horde got it.
+		open = true;
+		stop_ambient();
+		finished = true;
+	}
+
+	void destroy() {
+		finished = true;
+		open = true;
+		map_object::destroy();
+	}
+}
+
+/* --- what is running ------------------------------------------------------ */
+
+class fh_effect {
+	string id;
+	double duration = 0;
+	timer clock;
+	/* The sound an item makes for as long as it is on: the mask's breathing, the
+	 * scroll's aura. */
+	fh_sound@ ambient;
+
+	int64 get_remaining() const property {
+		int64 left = int64(duration) - clock.elapsed;
+		return left < 0 ? 0 : left;
+	}
+}
+
+/* --- the bag ---------------------------------------------------------------
+ *
+ * What the player is carrying, what is running, and the loot on the ground
+ * waiting to be carried. fh_game owns one and gives it a frame; everything else
+ * goes through the four numbers on fh_player.
+ */
+
+/* How many drops may be on the ground at once, so a long match does not turn
+ * into a field of beacons. */
+const uint MAX_GROUND_LOOT = 4;
+/* Chance in a hundred that a dead zombie was carrying something. */
+const double LOOT_DROP_CHANCE = 4;
+/* And a supply drop somewhere on the map on this schedule regardless, so a
+ * cautious player who is not killing much still finds things. */
+const double LOOT_SUPPLY_MIN = 55000;
+const double LOOT_SUPPLY_MAX = 105000;
+/* How far from the player a supply drop may land when the map does not say
+ * where loot belongs. Far enough to be a trip, near enough to be reachable. */
+const int LOOT_FALLBACK_MIN_TILES = 6;
+const int LOOT_FALLBACK_MAX_TILES = 16;
+
+class fh_items {
+	fh_game@ game;
+	world_map@ map;
+	sound_manager@ audio;
+	fh_player@ owner;
+	fh_item_catalog catalog;
+
+	/* What is carried, in the order it was first picked up, which is the order
+	 * tab cycles through. */
+	string[] carried;
+	private dictionary counts;
+	private fh_effect@[] running;
+	private fh_loot@[] ground;
+	private map_decoy@ decoy;
+
+	private timer supply_timer;
+	private double supply_interval = 60000;
+	private bool ready = false;
+	/* Spaces out the "you cannot carry another one of those" line, which would
+	 * otherwise be said every frame you stood on the thing. */
+	private timer full_warning;
+
+	void configure(fh_game@ g, world_map@ map, sound_manager@ audio, fh_player@ owner) {
+		@this.game = g;
+		@this.map = map;
+		@this.audio = audio;
+		@this.owner = owner;
+		catalog.build();
+		ready = true;
+	}
+
+	/* Wipes the slate at the start of a match. */
+	void reset() {
+		stand_down();
+		carried.resize(0);
+		counts.delete_all();
+		supply_timer.restart();
+		supply_interval = random(int(LOOT_SUPPLY_MIN), int(LOOT_SUPPLY_MAX));
+	}
+
+	/* Switches everything off without emptying the bag: what the match calls when
+	 * it ends. Whatever is still carried is only ever read by the summary, but a
+	 * filter left across the mixers or a beacon left calling would follow the
+	 * player out into the menus. */
+	void stand_down() {
+		clear_effects();
+		clear_ground();
+		clear_decoy();
+	}
+
+	/* --- carrying -------------------------------------------------------- */
+
+	int count(const string&in id) const {
+		int64 n = 0;
+		if (!counts.get(id, n)) return 0;
+		return int(n);
+	}
+
+	/* Takes one into the bag. False when there is no room for it, in which case
+	 * the caller leaves it on the ground. */
+	bool add(const string&in id, int amount = 1) {
+		if (@catalog.get(id) == null) return false;
+		int have = count(id);
+		if (have >= ITEM_MAX_CARRY) return false;
+		int now = have + amount;
+		if (now > ITEM_MAX_CARRY) now = ITEM_MAX_CARRY;
+		counts.set(id, int64(now));
+		if (have == 0) carried.insert_last(id);
+		return true;
+	}
+
+	private void take_one(const string&in id) {
+		int left = count(id) - 1;
+		if (left > 0) {
+			counts.set(id, int64(left));
+			return;
+		}
+		counts.delete(id);
+		for (uint i = 0; i < carried.length(); i++) {
+			if (carried[i] != id) continue;
+			carried.remove_at(i);
+			return;
+		}
+	}
+
+	/* "Gas mask, 2 carried, stops most of the damage..." - what cycling onto one
+	 * reads out, and what the inventory shows. */
+	string describe(const string&in id) {
+		fh_item_kind@ k = catalog.get(id);
+		if (@k == null) return id.replace("_", " ");
+		string result = k.display_name;
+		int n = count(id);
+		if (n > 1) result += ", " + n + " carried";
+		if (is_running(id)) result += ", " + int((remaining(id) + 999) / 1000) + " seconds left";
+		result += ", " + k.description;
+		return result;
+	}
+
+	/* --- using ----------------------------------------------------------- */
+
+	/* Uses one of what you are carrying. Returns false, having said why, when
+	 * there is nothing to use or it would do nothing. */
+	bool use(const string&in id) {
+		if (!ready or @owner == null or owner.dead) return false;
+		fh_item_kind@ k = catalog.get(id);
+		if (@k == null or count(id) <= 0) return false;
+		if (id == ITEM_FIRST_AID_KIT and owner.hp >= owner.max_hp) {
+			say("You are not hurt.");
+			return false;
+		}
+		if (id == ITEM_NOISEMAKER and @decoy != null and !decoy.finished) {
+			say("One is already chattering.");
+			return false;
+		}
+		take_one(id);
+		if (@audio != null) audio.play_direct(k.sounds_path + "/use.ogg", 90, CAT_SELF);
+		if (!k.timed) {
+			apply_instant(id);
+			return true;
+		}
+		start_effect(k);
+		return true;
+	}
+
+	private void apply_instant(const string&in id) {
+		if (id == ITEM_FIRST_AID_KIT) {
+			owner.hp = owner.max_hp;
+			say("Patched up. " + int(owner.hp) + " health.");
+			return;
+		}
+		if (id == ITEM_GRENADE_POUCH) {
+			owner.grenades += GRENADE_POUCH_COUNT;
+			say("" + int(owner.grenades) + " frag grenades.");
+			return;
+		}
+		if (id == ITEM_NOISEMAKER) {
+			deploy_decoy();
+			return;
+		}
+	}
+
+	/* Starts a timed item, or puts the clock back to the top if the same one is
+	 * already running. Using a second mask does not stack the protection; it
+	 * buys you another minute of it, which is the sane reading of two masks. */
+	private void start_effect(fh_item_kind@ k) {
+		fh_effect@ existing = find_effect(k.id);
+		if (@existing != null) {
+			existing.clock.restart();
+			say(k.display_name + " renewed, " + int(k.duration / 1000) + " seconds.");
+			return;
+		}
+		fh_effect e;
+		e.id = k.id;
+		e.duration = k.duration;
+		e.clock.restart();
+		running.insert_last(e);
+		apply(k.id, true);
+		@e.ambient = start_ambient_for(k.id);
+		say(k.display_name + " on, " + int(k.duration / 1000) + " seconds.");
+	}
+
+	private fh_sound@ start_ambient_for(const string&in id) {
+		if (@audio == null) return null;
+		// Only the two you keep hearing while they are on. Both are inside your
+		// own head rather than out in the world, because both are on your body.
+		if (id == ITEM_GAS_MASK) return audio.play_direct("items/gas_mask/loop.ogg", 42, CAT_SELF, true);
+		if (id == ITEM_DEMONIC_SCROLL) return audio.play_direct("items/demonic_scroll/loop.ogg", 50, CAT_SELF, true);
+		return null;
+	}
+
+	/* Switches one of fh_player's four numbers, or the aura, on or off. This is
+	 * the only place in the file that knows what a particular item means. */
+	private void apply(const string&in id, bool on) {
+		if (@owner == null) return;
+		if (id == ITEM_GAS_MASK) {
+			owner.damage_resistance = on ? GAS_MASK_RESISTANCE : 0;
+			if (@audio != null) audio.set_muffle(on, GAS_MASK_CUTOFF);
+			return;
+		}
+		if (id == ITEM_RUNNING_SHOES) {
+			owner.speed_factor = on ? RUNNING_SHOES_FACTOR : 1.0;
+			return;
+		}
+		if (id == ITEM_CAMOUFLAGE) {
+			owner.target_appeal = on ? CAMOUFLAGE_APPEAL : 1.0;
+			// Anything that had already decided to come for you gives up on the
+			// idea, otherwise the fatigues do nothing for thirteen seconds.
+			if (on) rethink_targets();
+			return;
+		}
+		if (id == ITEM_RABBITS_FOOT) {
+			owner.luck = on ? RABBITS_FOOT_LUCK : 1.0;
+			return;
+		}
+		if (id == ITEM_DEMONIC_SCROLL) {
+			if (@game != null) game.aura_radius = on ? DEMONIC_SCROLL_RADIUS : 0;
+			return;
+		}
+	}
+
+	private fh_effect@ find_effect(const string&in id) {
+		for (uint i = 0; i < running.length(); i++) {
+			if (running[i].id == id) return running[i];
+		}
+		return null;
+	}
+
+	bool is_running(const string&in id) {
+		return @find_effect(id) != null;
+	}
+
+	int64 remaining(const string&in id) {
+		fh_effect@ e = find_effect(id);
+		return @e == null ? 0 : e.remaining;
+	}
+
+	private void stop_effect(uint index, bool announce) {
+		fh_effect@ e = running[index];
+		running.remove_at(index);
+		apply(e.id, false);
+		if (@e.ambient != null) {
+			e.ambient.destroy();
+			@e.ambient = null;
+		}
+		if (!announce) return;
+		if (@audio != null) {
+			// Some of them have a sound of their own for wearing off; the rest
+			// share one.
+			string own = "items/" + e.id + "/end.ogg";
+			if (audio.exists(own)) audio.play_direct(own, 80, CAT_SELF);
+			else audio.play_direct("items/loot/expire.ogg", 70, CAT_SELF);
+		}
+		say(catalog.display_name(e.id) + " has worn off.");
+	}
+
+	void clear_effects() {
+		for (int i = int(running.length()) - 1; i >= 0; i--) stop_effect(uint(i), false);
+		running.resize(0);
+	}
+
+	/* What is on, for the match statistics readout. */
+	string describe_active() {
+		if (running.length() == 0) return "";
+		string result;
+		for (uint i = 0; i < running.length(); i++) {
+			if (i > 0) result += " ";
+			result += catalog.display_name(running[i].id) + ", " + int((running[i].remaining + 999) / 1000) + " seconds.";
+		}
+		return result;
+	}
+
+	/* --- the noisemaker --------------------------------------------------- */
+
+	private void deploy_decoy() {
+		clear_decoy();
+		if (@map == null) return;
+		map_decoy d;
+		d.configure(map, audio);
+		d.id = "noisemaker";
+		d.class_name = "noisemaker";
+		d.deploy(fh_trunc(owner.x), fh_trunc(owner.y), fh_trunc(owner.z), 420);
+		map.objects.insert_last(d);
+		@decoy = d;
+		// Everything nearby that had settled on a target looks again, and finds a
+		// loud, weak, breakable thing standing where you are.
+		rethink_targets();
+		say("The teeth are chattering where you dropped them. Get away from them.");
+	}
+
+	private void clear_decoy() {
+		if (@decoy == null) return;
+		decoy.destroy();
+		remove_object(decoy);
+		@decoy = null;
+	}
+
+	private void remove_object(map_object@ o) {
+		if (@map == null or @o == null) return;
+		for (uint i = 0; i < map.objects.length(); i++) {
+			if (@map.objects[i] !is @o) continue;
+			map.objects.remove_at(i);
+			return;
+		}
+	}
+
+	bool get_decoy_running() const property {
+		return @decoy != null and !decoy.finished;
+	}
+
+	/* Makes every zombie near the player choose a target again. Used when the
+	 * camouflage goes on and when a decoy is dropped, both of which change the
+	 * answer for anything already on its way. */
+	private void rethink_targets() {
+		if (@game == null or @owner == null) return;
+		for (uint i = 0; i < game.zombies.length(); i++) {
+			fh_zombie@ z = game.zombies[i];
+			if (z.dead or z.removed or z.knocked or z.captured) continue;
+			if (get_3d_distance(owner.x, owner.y, owner.z, z.x, z.y, z.z) > 22) continue;
+			z.clear_target();
+			z.find_target();
+		}
+	}
+
+	/* --- loot on the ground ---------------------------------------------- */
+
+	uint get_ground_count() const property {
+		return ground.length();
+	}
+
+	/* Puts a named item on the ground at a point, if there is room in the field
+	 * for it. */
+	bool drop_at(const string&in id, double x, double y, double z) {
+		if (!ready or ground.length() >= MAX_GROUND_LOOT) return false;
+		if (@catalog.get(id) == null) return false;
+		fh_loot l;
+		l.configure(map, audio, id);
+		l.place(x, y, z);
+		ground.insert_last(l);
+		return true;
+	}
+
+	/* Rolls for a drop where a zombie died. The luck the rabbit's foot grants
+	 * deliberately does not apply here: it is a powerup charm, and having it
+	 * also make more of itself appear would be a loop. */
+	void on_zombie_killed(double x, double y, double z) {
+		if (!ready) return;
+		if (random(0, 100) > int(LOOT_DROP_CHANCE)) return;
+		drop_at(catalog.random_id(), fh_trunc(x), fh_trunc(y), fh_trunc(z));
+	}
+
+	/* The scheduled supply drop. Maps may say where these belong with a
+	 * lootSpawn element; where one does not, a spot is found a walk away from
+	 * the player on the floor they are standing on. */
+	private void supply_drop() {
+		if (@map == null or @owner == null) return;
+		double dx = 0, dy = 0, dz = 0;
+		if (!find_drop_spot(dx, dy, dz)) return;
+		if (!drop_at(catalog.random_id(), dx, dy, dz)) return;
+		// Which way and how far, once. A drop from a dead zombie needs no such
+		// notice because you were standing there when it happened; one that
+		// lands across the map does, or the beacon is a noise you have to go
+		// looking for the source of.
+		double away = get_3d_distance(owner.x, owner.y, owner.z, dx, dy, dz);
+		say("Something has dropped to the " + direction_name(calculate_angle(owner.x, owner.y, dx, dy))
+			+ ", " + fh_number(away, 0) + " tiles away.");
+	}
+
+	private bool find_drop_spot(double&out dx, double&out dy, double&out dz) {
+		dx = 0;
+		dy = 0;
+		dz = 0;
+		if (map.loot_spawns.length() > 0) {
+			// Try a few of the map's own spots rather than the first one, so a
+			// map with four of them uses all four.
+			for (int attempt = 0; attempt < 6; attempt++) {
+				map_spawn@ s = map.loot_spawns[random(0, int(map.loot_spawns.length()) - 1)];
+				if (!s.active) continue;
+				vector p = s.area.random_point();
+				int cx = fh_trunc(p.x), cy = fh_trunc(p.y), cz = fh_trunc(p.z);
+				if (map.is_unwalkable_cell(cx, cy, cz)) continue;
+				if (occupied(cx, cy, cz)) continue;
+				dx = cx;
+				dy = cy;
+				dz = cz;
+				return true;
+			}
+			return false;
+		}
+		int px = fh_trunc(owner.x), py = fh_trunc(owner.y), pz = fh_trunc(owner.z);
+		for (int attempt = 0; attempt < 40; attempt++) {
+			int reach = random(LOOT_FALLBACK_MIN_TILES, LOOT_FALLBACK_MAX_TILES);
+			double heading = random(0, 359);
+			vector at = fh_move(px, py, pz, heading, 0, reach);
+			int cx = fh_trunc(at.x), cy = fh_trunc(at.y);
+			if (!map.in_bounds(cx, cy, pz)) continue;
+			if (map.is_unwalkable_cell(cx, cy, pz)) continue;
+			if (occupied(cx, cy, pz)) continue;
+			dx = cx;
+			dy = cy;
+			dz = pz;
+			return true;
+		}
+		return false;
+	}
+
+	private bool occupied(int cx, int cy, int cz) const {
+		for (uint i = 0; i < ground.length(); i++) {
+			if (fh_trunc(ground[i].x) == cx and fh_trunc(ground[i].y) == cy and fh_trunc(ground[i].z) == cz) return true;
+		}
+		return false;
+	}
+
+	void clear_ground() {
+		for (uint i = 0; i < ground.length(); i++) ground[i].destroy();
+		ground.resize(0);
+	}
+
+	/* --- the frame -------------------------------------------------------- */
+
+	void loop() {
+		if (!ready) return;
+		expire_effects();
+		advance_ground();
+		advance_decoy();
+		if (@owner == null or owner.dead) return;
+		if (supply_timer.elapsed < int64(supply_interval)) return;
+		supply_timer.restart();
+		supply_interval = random(int(LOOT_SUPPLY_MIN), int(LOOT_SUPPLY_MAX));
+		supply_drop();
+	}
+
+	private void expire_effects() {
+		for (int i = int(running.length()) - 1; i >= 0; i--) {
+			if (running[uint(i)].clock.elapsed < int64(running[uint(i)].duration)) continue;
+			stop_effect(uint(i), true);
+		}
+	}
+
+	private void advance_ground() {
+		for (int i = int(ground.length()) - 1; i >= 0; i--) {
+			fh_loot@ l = ground[uint(i)];
+			l.loop();
+			if (!l.gone and @owner != null and !owner.dead and l.in_reach(owner.x, owner.y, owner.z)) {
+				// Reaching it is picking it up. There is no key for this on
+				// purpose: you found it by ear and walked to it, which is the
+				// whole of the interaction.
+				string id = l.item_id;
+				if (add(id)) {
+					l.collect();
+					if (@audio != null) audio.play_direct("items/" + id + "/get.ogg", 85, CAT_SELF);
+					say("Picked up a " + catalog.display_name(id).lower()
+						+ (count(id) > 1 ? ", " + count(id) + " carried." : "."));
+				} else if (full_warning.elapsed >= 5000) {
+					// Standing on something you cannot carry, with the beacon still
+					// going, is otherwise silence you have to work out for yourself.
+					full_warning.restart();
+					if (@audio != null) audio.play_direct("ui/maperror.ogg", 55, CAT_UI);
+					say("You are already carrying " + ITEM_MAX_CARRY + " " + catalog.display_name(id).lower() + ".");
+				}
+			}
+			if (!l.gone) continue;
+			l.destroy();
+			ground.remove_at(uint(i));
+		}
+	}
+
+	private void advance_decoy() {
+		if (@decoy == null) return;
+		if (!decoy.finished) return;
+		remove_object(decoy);
+		@decoy = null;
+	}
+
+	/* Everything spoken from here goes through the match's own message plumbing
+	 * when there is one, so it is filed in the buffers with everything else. */
+	private void say(const string&in text) {
+		if (@game != null) game.message(text);
+		else speak(text);
+	}
+}

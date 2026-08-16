@@ -23,6 +23,7 @@
 #include "fh_grenade.nvgt"
 #include "fh_character.nvgt"
 #include "fh_missions.nvgt"
+#include "fh_items.nvgt"
 #include "fh_bot.nvgt"
 #include "speech.nvgt"
 
@@ -119,6 +120,16 @@ class fh_game {
 	/* Grenades in flight, or armed and still in hand. */
 	fh_grenade@[] grenades;
 
+	/* --- strategic items -------------------------------------------------
+	 *
+	 * What the player is carrying, what is running, and what is lying on the
+	 * map waiting to be found. All of it lives in fh_items.nvgt; the match
+	 * gives it a frame and tells it when a zombie died. */
+	fh_items items;
+	/* How far the demonic scroll's aura holds zombies off, in tiles, or zero
+	 * when nobody has read one. Set by fh_items; read by fh_zombie. */
+	double aura_radius = 0;
+
 	/* Pathfinding, shared by every zombie and metered per frame. */
 	private fh_astar searcher;
 	private path_request@[] path_queue;
@@ -163,6 +174,15 @@ class fh_game {
 		combatants.resize(0);
 		combatants.insert_last(player);
 		searcher.configure(map);
+		items.configure(this, map, audio, player);
+	}
+
+	/* True for a point the demonic scroll's aura is keeping clear. Zombies ask
+	 * this before every step, so it is deliberately a distance test and nothing
+	 * more. */
+	bool inside_aura(double x, double y, double z) const {
+		if (aura_radius <= 0 or @player == null or player.dead) return false;
+		return get_3d_distance(player.x, player.y, player.z, x, y, z) < aura_radius;
 	}
 
 	/* --- pathfinding ---------------------------------------------------- */
@@ -294,6 +314,8 @@ class fh_game {
 		for (uint i = 0; i < grenades.length(); i++) grenades[i].destroy();
 		grenades.resize(0);
 		@armed_grenade = null;
+		aura_radius = 0;
+		items.reset();
 		clear_path_requests();
 		clear_squad();
 		player.in_match = true;
@@ -405,6 +427,7 @@ class fh_game {
 		grenades.resize(0);
 		@armed_grenade = null;
 		player.weapons_locked = true;
+		pack_up_items();
 		stand_down_squad();
 	}
 
@@ -426,7 +449,18 @@ class fh_game {
 		grenades.resize(0);
 		@armed_grenade = null;
 		player.weapons_locked = true;
+		pack_up_items();
 		stand_down_squad();
+	}
+
+	/* Switches off whatever the player had running and silences the loot still
+	 * lying about. Without this the mask's low pass filter would follow you out
+	 * of the match and into the menus, and a beacon nobody reached would go on
+	 * calling over the game over sting. */
+	private void pack_up_items() {
+		aura_radius = 0;
+		items.stand_down();
+		if (@audio != null) audio.set_muffle(false);
 	}
 
 	/* Takes the teammates out of the fight when the match ends, leaving them in
@@ -547,6 +581,8 @@ class fh_game {
 			}
 		}
 		randomize_powerup(z.powerup_chance);
+		// And it may have been carrying something, which stays where it fell.
+		items.on_zombie_killed(z.x, z.y, z.z);
 	}
 
 	void on_player_died(fh_player@ p) {
@@ -688,6 +724,9 @@ class fh_game {
 	 * randomize_powerup in zomby_game.ts. */
 	void randomize_powerup(double percentage) {
 		if (gotten_powerups > 4) return;
+		// A rabbit's foot is exactly this superstition and nothing else: it does
+		// not help you fight, it makes the field give things up more often.
+		if (@player != null) percentage *= player.luck;
 		if (random(0, 100) > int(percentage)) return;
 		int[] pool = { POWERUP_MAX_AMMO, POWERUP_DOUBLE_POINTS, POWERUP_INSTAKILL, POWERUP_NUKE, POWERUP_CARPENTER };
 		// Shuffle, then take the first that is not already running.
@@ -797,10 +836,36 @@ class fh_game {
 	 * horde is cover rather than a liability. */
 	void resolve_shot_from(fh_player@ shooter, fh_weapon@ w, double angle, double pitch) {
 		if (@w == null or @shooter == null) return;
+		double distance = 0;
+		fh_zombie@ hit = line_of_fire(shooter, w.range, angle, pitch, distance, w);
+		if (@hit == null) return;
+		shooter.total_hits += 1;
+		double dealt = w.roll_damage();
+		hit.take_damage(dealt, shooter);
+		// The same hit that hurt it may also move it. Whether it does is down to
+		// the weight of the thing against the weight of the round; see
+		// fh_zombie's knockback notes. The throw follows the line of the shot, so
+		// what you hear go away from you is what you were aiming at - including
+		// when it was already dead when the round arrived.
+		hit.knock_back(angle, dealt, shooter);
+	}
+
+	/* Walks the line a shot would take and returns the first zombie standing in
+	 * it, or null if a wall or the weapon's range comes first. distance comes
+	 * back as how far away that zombie is.
+	 *
+	 * Both the bullet and the target lock tone go through here, which is the
+	 * point: the tone has to agree with the shot exactly, or it is telling you
+	 * something that is not true. Pass the weapon to have the wall the shot
+	 * stopped against make a noise; the lock check passes null and is silent.
+	 */
+	fh_zombie@ line_of_fire(fh_player@ shooter, double range, double angle, double pitch, double&out distance, fh_weapon@ w = null) {
+		distance = 0;
+		if (@shooter == null or @map == null) return null;
 		double cx = shooter.x, cy = shooter.y, cz = shooter.z;
 		int last_x = 0, last_y = 0, last_z = 0;
 		bool have_last = false;
-		int samples = int(w.range) * 2;
+		int samples = int(range) * 2;
 		for (int step = 0; step <= samples; step++) {
 			int ix = fh_trunc(cx), iy = fh_trunc(cy), iz = fh_trunc(cz);
 			if (!have_last or ix != last_x or iy != last_y or iz != last_z) {
@@ -810,22 +875,13 @@ class fh_game {
 				have_last = true;
 				fh_zombie@ hit = zombie_in_cell(ix, iy, iz);
 				if (@hit != null) {
-					shooter.total_hits += 1;
-					double dealt = w.roll_damage();
-					hit.take_damage(dealt, shooter);
-					// The same hit that hurt it may also move it. Whether it
-					// does is down to the weight of the thing against the
-					// weight of the round; see fh_zombie's knockback notes. The
-					// throw follows the line of the shot, so what you hear go
-					// away from you is what you were aiming at - including when
-					// it was already dead when the round arrived.
-					hit.knock_back(angle, dealt, shooter);
-					return;
+					distance = get_3d_distance(shooter.x, shooter.y, shooter.z, hit.x, hit.y, hit.z);
+					return hit;
 				}
 				string tile = map.get_tile_at(ix, iy, iz);
 				if (tile.starts_with("wall")) {
-					if (!w.melee and @audio != null) audio.play_unbound("foley/bullet_impacts/" + tile, cx, cy, cz, 100, CAT_WORLD);
-					return;
+					if (@w != null and !w.melee and @audio != null) audio.play_unbound("foley/bullet_impacts/" + tile, cx, cy, cz, 100, CAT_WORLD);
+					return null;
 				}
 			}
 			vector next = fh_move(cx, cy, cz, angle, pitch, 0.5);
@@ -833,6 +889,7 @@ class fh_game {
 			cy = next.y;
 			cz = next.z;
 		}
+		return null;
 	}
 
 	fh_zombie@ zombie_at(double x, double y, double z) {
@@ -972,6 +1029,7 @@ class fh_game {
 		advance_pathfinding();
 		advance_grenades();
 		expire_powerups();
+		items.loop();
 		advance_revive();
 		// Teammates get the ordinary player frame - health regeneration, weapon
 		// timers, their character's speech - and then their own turn to think.
@@ -1107,9 +1165,11 @@ class fh_game {
 		return "" + near + (near == 1 ? " zombie" : " zombies") + " within " + int(radius) + " tiles, closest to the " + nearest_direction + " at " + fh_number(nearest, 1) + " tiles.";
 	}
 
-	string describe_stats() const {
+	string describe_stats() {
 		string name = @player.character != null ? player.character.display_name + ", round " : "Round ";
 		string result = name + round + ". " + int(player.points) + " points, " + int(player.kills) + " kills, " + int(player.accuracy) + " percent accuracy, " + int(player.hp) + " health.";
+		string running = items.describe_active();
+		if (!running.is_empty()) result += " " + running;
 		if (bots.length() > 0) result += " " + describe_squad();
 		return result;
 	}

@@ -209,6 +209,11 @@ class world_map {
 	map_object@[] objects;
 	/* Where a rescue mission's survivors start out, caged. */
 	map_spawn@[] survivor_spawns;
+	/* Where the match's periodic supply drops may land. A map with none of
+	 * these still gets drops; fh_items falls back to finding a walkable spot a
+	 * walk away from the player. Naming them lets a mapper put loot somewhere
+	 * worth going rather than somewhere merely reachable. */
+	map_spawn@[] loot_spawns;
 	/* Named points and areas a mission reads by name: an extraction zone, a
 	 * lockdown zone and its console, a specimen's pen, a containment point.
 	 * One generic list rather than a new class per mission, the same way

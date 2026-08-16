@@ -61,6 +61,13 @@
 
 		<playerSpawn bounds="-3 3 -20 -16 0 0"/>
 
+		<!-- Where supply drops land: out on the open ground the tower looks
+			over, and one up on the deck for whoever is already up there. -->
+		<lootSpawn bounds="-26 -18 -8 8 0 0"/>
+		<lootSpawn bounds="18 26 -8 8 0 0"/>
+		<lootSpawn bounds="-8 8 18 26 0 0"/>
+		<lootSpawn bounds="-8 -2 -8 -2 7 7"/>
+
 		<!-- Wall buys, one on the ground floor for each side of the door, and
 			a sniper rifle up on the deck for the lookout it is built for. -->
 		<wallbuy bounds="-9 -9 -6 -4 0 1" weapon_name="m1911" weapon_cost="500" ammo_cost="250"/>

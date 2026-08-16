@@ -236,7 +236,9 @@ void help_menu() {
 		"Final Hour is an audio first person shooter. You hold out against endless rounds of zombies, spending the points you earn on weapons, doors and perks.",
 		"Movement. " + keys.key_name_of("move_forward") + " and " + keys.key_name_of("move_backward") + " walk forwards and backwards. " + keys.key_name_of("move_left") + " and " + keys.key_name_of("move_right") + " turn. " + keys.key_name_of("strafe_left") + " and " + keys.key_name_of("strafe_right") + " step sideways. Hold " + keys.key_name_of("run") + " to sprint, and hold " + keys.key_name_of("snap_modifier") + " with a movement key to snap by 45 degrees.",
 		"Climbing. " + keys.key_name_of("move_up") + " and " + keys.key_name_of("move_down") + " take stairs and ladders.",
-		"Fighting. " + keys.key_name_of("fire_weapon") + " fires, " + keys.key_name_of("reload_weapon") + " reloads, and the number keys 1 to 3 choose a weapon. " + keys.key_name_of("check_ammo") + " reads your magazine and " + keys.key_name_of("check_reserves") + " your reserves. " + keys.key_name_of("pitch_up") + " and " + keys.key_name_of("pitch_down") + " aim up and down for shooting from high ground.",
+		"Fighting. " + keys.key_name_of("fire_weapon") + " fires, " + keys.key_name_of("reload_weapon") + " reloads, and the number keys 1 to 3 choose a weapon. " + keys.key_name_of("check_ammo") + " reads your magazine and " + keys.key_name_of("check_reserves") + " your reserves. " + keys.key_name_of("pitch_up") + " and " + keys.key_name_of("pitch_down") + " aim up and down for shooting from high ground. While your line of fire is on a zombie you will hear a tick, faster and higher the closer it is; you can turn that off in the options.",
+		"Your other hand. " + keys.key_name_of("cycle_item") + " moves through everything you are carrying, and shift with it moves back: your weapons, then your grenades, then any items you have found. Landing on a weapon draws it. Landing on anything else only chooses it, and " + keys.key_name_of("use_item") + " is what actually uses it, so you never pull a pin by accident.",
+		"Loot. Things worth having turn up on the map as you play, dropped by the dead and left by supply drops, and each one calls out with a beacon whose pitch tells you which of the eight it is. Walk onto it and it is yours. Between them they will make you faster, harder to kill, harder to notice, or surrounded by an aura nothing can push through, and every one of them costs you something.",
 		"Finding your way. " + keys.key_name_of("speak_location") + " reads your position, " + keys.key_name_of("speak_zone") + " names the area you are in, " + keys.key_name_of("player_radar") + " sweeps for nearby zombies, and F4 toggles the sonar, which warns you about walls, drops and open space.",
 		"Spending points. " + keys.key_name_of("interact") + " uses whatever you are standing next to: a wall buy for a weapon or ammunition, a door to open a new part of the map, the power switch, a perk machine, or a broken window to board it up again.",
 		"Staying alive. " + keys.key_name_of("check_health") + " reads your health and " + keys.key_name_of("check_stats") + " your score. Every third round may be a hell hound round; when you kill a hound, run, because they explode.",
@@ -274,6 +276,7 @@ void options_menu() {
 		m.intro_text = "Options";
 		m.add_item("Head related transfer function: " + (options.get_bool("hrtf", true) ? "on" : "off"), "hrtf");
 		m.add_item("Sonar: " + (options.get_bool("sonar", false) ? "on" : "off"), "sonar");
+		m.add_item("Target lock tone: " + (options.get_bool("lock_tone", true) ? "on" : "off"), "lock");
 		m.add_item("Stream ambience from disc: " + (options.get_bool("stream_ambience", false) ? "on" : "off"), "stream");
 		m.add_item("Announce zones on entry: " + (options.get_bool("announce_zones", true) ? "on" : "off"), "zones");
 		m.add_item("Speak your heading after turning: " + (options.get_bool("speak_on_turn", true) ? "on" : "off"), "turn");
@@ -295,6 +298,11 @@ void options_menu() {
 			audio.set_hrtf(on);
 		} else if (id == "sonar") {
 			options.set_bool("sonar", !options.get_bool("sonar", false));
+		} else if (id == "lock") {
+			bool on = !options.get_bool("lock_tone", true);
+			options.set_bool("lock_tone", on);
+			// A quick demonstration, so the choice is not made blind.
+			audio.play_direct(on ? "ui/lock/acquire.ogg" : "ui/lock/lost.ogg", 60, CAT_UI);
 		} else if (id == "stream") {
 			bool on = !options.get_bool("stream_ambience", false);
 			options.set_bool("stream_ambience", on);

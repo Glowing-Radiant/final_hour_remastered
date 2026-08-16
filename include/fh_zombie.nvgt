@@ -107,6 +107,10 @@ class fh_zombie : fh_entity {
 	timer idle_timer;
 	timer cry_timer;
 	timer death_timer;
+	/* Spaces out the noise a body makes leaning on the demonic scroll's aura;
+	 * see struggle() below. */
+	private timer aura_timer;
+	private double next_struggle = 700;
 	/* Set when a route to the player comes back empty, and timed from that
 	 * moment; see PLAYER_UNREACHABLE_COOLDOWN. A bare timer will not do here,
 	 * because a fresh one is already running. */
@@ -191,6 +195,17 @@ class fh_zombie : fh_entity {
 		return @target_player != null or @target_window != null;
 	}
 
+	/* What it settled on. Read only, and read by tests - checking that a
+	 * noisemaker really did pull something off you is otherwise impossible from
+	 * outside, since a zombie walking away could just as well be lost. */
+	fh_player@ get_target_person() const property {
+		return target_player;
+	}
+
+	map_window@ get_target_barricade() const property {
+		return target_window;
+	}
+
 	void clear_target() {
 		@target_player = null;
 		@target_window = null;
@@ -218,7 +233,9 @@ class fh_zombie : fh_entity {
 		for (uint i = 0; i < game.combatants.length(); i++) {
 			fh_player@ c = game.combatants[i];
 			if (@c == null or c.dead) continue;
-			double s = target_score(c.x, c.y, c.z, c.hp, true);
+			// Camouflage fatigues make somebody less worth crossing a room for
+			// without making them invisible; see target_appeal in fh_entity.nvgt.
+			double s = target_score(c.x, c.y, c.z, c.hp, true) * c.target_appeal;
 			if (@best != null and s <= best_score) continue;
 			@best = c;
 			best_score = s;
@@ -238,7 +255,10 @@ class fh_zombie : fh_entity {
 			if (@w == null or w.open) continue;
 			vector c = w.area.centre;
 			if (abs(c.x - x) > 20 or abs(c.y - y) > 20) continue;
-			double score = target_score(c.x, c.y, c.z, w.hp, false);
+			// A barricade adds nothing here. A chattering noisemaker does, which
+			// is what makes the horde walk away from a live person to go and
+			// break a toy; see map_window::appeal_bonus.
+			double score = target_score(c.x, c.y, c.z, w.hp, false) + w.appeal_bonus(get_3d_distance(x, y, z, c.x, c.y, c.z));
 			if (@best_window == null or score > best_window_score) {
 				@best_window = w;
 				best_window_score = score;
@@ -709,6 +729,17 @@ class fh_zombie : fh_entity {
 			find_target();
 			return;
 		}
+		// Nothing gets to stand inside the demonic scroll's aura, including
+		// whatever was already on top of you when it was read. Handled here as
+		// well as in advance_along_path because a zombie that has arrived and is
+		// swinging has no path left to be stopped along.
+		if (@game != null and game.aura_radius > 0 and game.inside_aura(x, y, z)) {
+			if (movement_timer.elapsed >= int64(movement_time)) {
+				movement_timer.restart();
+				shoulder_out();
+			}
+			return;
+		}
 		if (cry_timer.elapsed >= int64(next_cry)) {
 			cry_timer.restart();
 			next_cry = random(5639, 23000);
@@ -760,9 +791,49 @@ class fh_zombie : fh_entity {
 		if (path_step >= path.length() or movement_timer.elapsed < int64(movement_time)) return;
 		movement_timer.restart();
 		vector step = path[path_step];
+		// The demonic scroll's aura. A body already inside it when the scroll was
+		// read is walked back out; one trying to get in loses the step and leans
+		// on it instead. Either way the step is spent, so an aura slows a horde
+		// down as well as holding it off.
+		if (@game != null and game.aura_radius > 0) {
+			if (game.inside_aura(x, y, z)) {
+				shoulder_out();
+				return;
+			}
+			if (game.inside_aura(step.x, step.y, step.z)) {
+				struggle();
+				return;
+			}
+		}
 		path_step++;
 		hfacing = calculate_angle(x, y, step.x, step.y);
 		move(step.x, step.y, step.z, true, "walk");
+	}
+
+	/* Leaning on the aura and getting nowhere. Throttled, or a wall of bodies
+	 * against it would be a wall of noise. */
+	private void struggle() {
+		if (aura_timer.elapsed < int64(next_struggle)) return;
+		aura_timer.restart();
+		next_struggle = random(650, 1500);
+		play_sound("items/demonic_scroll/struggle/", false, volume * 0.8, 0, 0, 0, random(88, 108));
+	}
+
+	/* Pushed back out of an aura that came on around it, one tile at a time
+	 * along the line away from whoever is carrying the scroll. */
+	private void shoulder_out() {
+		struggle();
+		if (@game == null or @game.player == null or @map == null) return;
+		double away = calculate_angle(game.player.x, game.player.y, x, y);
+		vector back = fh_move(x, y, z, snap_angle(away, 45), 0, 1);
+		if (!map.in_bounds(back.x, back.y, back.z) or map.is_unwalkable(back.x, back.y, back.z)) return;
+		// Not over an edge. A body walking backwards off a catwalk would have to
+		// fall, and the aura branch of loop() never reaches the falling code; more
+		// to the point, an aura pushes things away, it does not throw them off
+		// things. A body with nowhere to go simply stays where it is, leaning.
+		if (map.is_air(back.x, back.y, back.z)) return;
+		hfacing = wrap_angle(away + 180);
+		move(fh_trunc(back.x), fh_trunc(back.y), fh_trunc(back.z), true, "walk");
 	}
 
 	/* A captured specimen's loop: no targets, no attacking, just an escort

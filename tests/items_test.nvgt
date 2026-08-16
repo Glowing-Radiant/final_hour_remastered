@@ -1,0 +1,291 @@
+/* Items test: does loot reach the bag, and does using it change the game?
+ *
+ * Every item in fh_items.nvgt works by setting one number that some other part
+ * of the game already reads - resistance, speed, appeal, luck, the aura radius -
+ * so each check below sets the item going and then looks at the thing that is
+ * supposed to have changed, rather than at the item system's own bookkeeping.
+ * Two of them go further and prove the consequence: the gas mask by taking a
+ * hundred points of damage and counting what actually landed, and the demonic
+ * scroll by putting a zombie two tiles away and watching where it ends up.
+ *
+ * Everything is driven directly rather than through fh_game::loop(), so the
+ * round spawner never runs and the only zombies in the match are the ones put
+ * there on purpose.
+ */
+
+#include "fh_math.nvgt"
+#include "fh_audio.nvgt"
+#include "fh_map.nvgt"
+#include "fh_map_loader.nvgt"
+#include "fh_objects.nvgt"
+#include "fh_weapons.nvgt"
+#include "fh_entity.nvgt"
+#include "fh_astar.nvgt"
+#include "fh_zombie.nvgt"
+#include "fh_items.nvgt"
+#include "fh_game.nvgt"
+#include "fh_camera.nvgt"
+#include "fh_buffer.nvgt"
+
+sound_manager audio;
+weapon_library weapons;
+buffer_set buffers;
+world_map@ map;
+int failures = 0;
+
+/* Open ground on the dirt track south of the building, with room in every
+ * direction for a body to be pushed around in. */
+const double ORIGIN_X = 0;
+const double ORIGIN_Y = -20;
+const double ORIGIN_Z = 0;
+
+void check(const string&in what, bool ok) {
+	println((ok ? "  ok   " : "  FAIL ") + what);
+	if (!ok) failures++;
+}
+
+fh_zombie@ place(fh_game@ game, double x, double y, double z, double hp) {
+	fh_zombie zed;
+	zed.configure(map, audio, "target");
+	@zed.game = game;
+	zed.setup(x, y, z, hp, 30);
+	game.zombies.insert_last(zed);
+	return zed;
+}
+
+/* Gives a single item to the player and uses it, without waiting for one to be
+ * found on the floor. */
+bool equip(fh_game@ game, const string&in id) {
+	game.items.add(id);
+	return game.items.use(id);
+}
+
+void main() {
+	if (!directory_exists("data")) chdir("..");
+	show_window("Final Hour items test");
+	audio.init(false);
+	audio.set_category_volume(CAT_MUSIC, 0);
+	audio.set_category_volume(CAT_AMBIENCE, 0);
+	weapons.load_all(audio);
+
+	map_loader loader;
+	@map = loader.load("maps/offline.map", audio);
+	if (@map == null) {
+		println("MAP LOAD FAILED: " + loader.error);
+		return;
+	}
+
+	fh_player player;
+	player.configure(map, audio, "you");
+	fh_camera camera;
+	camera.configure(map, audio);
+	fh_game game;
+	game.configure(map, audio, weapons, player, buffers);
+	camera.set_focus(player);
+	game.start();
+	game.zombies.resize(0);
+	player.move(ORIGIN_X, ORIGIN_Y, ORIGIN_Z, false);
+
+	println("--- the catalogue ---");
+	int described = 0;
+	for (uint i = 0; i < FH_ITEM_IDS.length(); i++) {
+		fh_item_kind@ k = game.items.catalog.get(FH_ITEM_IDS[i]);
+		if (@k != null and !k.display_name.is_empty() and !k.description.is_empty()) described++;
+	}
+	check("all " + FH_ITEM_IDS.length() + " items have a name and a description", described == int(FH_ITEM_IDS.length()));
+	int unknown = 0;
+	for (int i = 0; i < 200; i++) {
+		if (@game.items.catalog.get(game.items.catalog.random_id()) == null) unknown++;
+	}
+	check("two hundred weighted draws all name a real item", unknown == 0);
+	// The paths, not just the files: a sound path without its extension resolves
+	// to nothing and fails silently, which is exactly the bug this catches.
+	int voiceless = 0;
+	for (uint i = 0; i < FH_ITEM_IDS.length(); i++) {
+		fh_item_kind@ k = game.items.catalog.get(FH_ITEM_IDS[i]);
+		if (@k == null) continue;
+		if (!audio.exists(k.sounds_path + "/get.ogg")) voiceless++;
+		if (!audio.exists(k.sounds_path + "/use.ogg")) voiceless++;
+		if (k.timed and !audio.exists(k.sounds_path + "/end.ogg") and !audio.exists("items/loot/expire.ogg")) voiceless++;
+	}
+	check("and every one has a sound for arriving, for being used and for wearing off", voiceless == 0);
+
+	println("--- carrying ---");
+	int accepted = 0;
+	for (int i = 0; i < ITEM_MAX_CARRY + 2; i++) {
+		if (game.items.add(ITEM_GAS_MASK)) accepted++;
+	}
+	check("the bag takes exactly " + ITEM_MAX_CARRY + " of one thing", accepted == ITEM_MAX_CARRY and game.items.count(ITEM_GAS_MASK) == ITEM_MAX_CARRY);
+	int listed = 0;
+	for (uint i = 0; i < game.items.carried.length(); i++) {
+		if (game.items.carried[i] == ITEM_GAS_MASK) listed++;
+	}
+	check("and lists it once however many are in it", listed == 1);
+
+	println("--- finding it on the floor ---");
+	game.items.clear_effects();
+	game.items.clear_ground();
+	// Somewhere the player is not standing, so the pickup has to be walked to.
+	double lx = ORIGIN_X + 3, ly = ORIGIN_Y;
+	check("a drop can be put on the ground", game.items.drop_at(ITEM_FIRST_AID_KIT, lx, ly, ORIGIN_Z) and game.items.ground_count == 1);
+	game.items.loop();
+	check("and standing well away from it leaves it there", game.items.ground_count == 1 and game.items.count(ITEM_FIRST_AID_KIT) == 0);
+	player.move(lx, ly, ORIGIN_Z, false);
+	game.items.loop();
+	check("walking onto it is picking it up, with no key to press", game.items.count(ITEM_FIRST_AID_KIT) == 1);
+	check("and it stops calling once it is yours", game.items.ground_count == 0);
+	player.move(ORIGIN_X, ORIGIN_Y, ORIGIN_Z, false);
+
+	println("--- the things that happen at once ---");
+	player.hp = 30;
+	check("a first aid kit puts you back to full", game.items.use(ITEM_FIRST_AID_KIT) and player.hp == player.max_hp);
+	check("and is used up", game.items.count(ITEM_FIRST_AID_KIT) == 0);
+	check("using one you do not have does nothing", !game.items.use(ITEM_FIRST_AID_KIT));
+	player.grenades = 0;
+	check("a grenade pouch is " + int(GRENADE_POUCH_COUNT) + " more frags", equip(game, ITEM_GRENADE_POUCH) and player.grenades == GRENADE_POUCH_COUNT);
+
+	println("--- the gas mask ---");
+	game.items.clear_effects();
+	check("it goes on", equip(game, ITEM_GAS_MASK) and game.items.is_running(ITEM_GAS_MASK));
+	check("and sets the resistance it is for", player.damage_resistance == GAS_MASK_RESISTANCE);
+	check("and puts the world behind a filter", audio.muffled);
+	player.hp = player.max_hp;
+	player.take_damage(100);
+	double landed = player.max_hp - player.hp;
+	println("  a hundred points of damage arrived as " + fh_number(landed, 1));
+	check("so a hundred points of damage lands as " + int(100 * (1 - GAS_MASK_RESISTANCE)), abs(landed - 100 * (1 - GAS_MASK_RESISTANCE)) < 0.001);
+	game.items.clear_effects();
+	check("taking it off restores both", player.damage_resistance == 0 and !audio.muffled);
+	player.hp = player.max_hp;
+
+	println("--- the rest of what you can wear ---");
+	check("running shoes shorten a step", equip(game, ITEM_RUNNING_SHOES) and player.speed_factor == RUNNING_SHOES_FACTOR);
+	check("camouflage makes you less worth coming for", equip(game, ITEM_CAMOUFLAGE) and player.target_appeal == CAMOUFLAGE_APPEAL);
+	check("a rabbit's foot is pure superstition", equip(game, ITEM_RABBITS_FOOT) and player.luck == RABBITS_FOOT_LUCK);
+	check("three at once all run together", game.items.is_running(ITEM_RUNNING_SHOES) and game.items.is_running(ITEM_CAMOUFLAGE) and game.items.is_running(ITEM_RABBITS_FOOT));
+	game.items.add(ITEM_RUNNING_SHOES);
+	// Let the clock run down a measurable amount first, or "the clock went back
+	// up" is a claim about a couple of milliseconds.
+	wait(120);
+	int64 before = game.items.remaining(ITEM_RUNNING_SHOES);
+	game.items.use(ITEM_RUNNING_SHOES);
+	check("a second pair renews the clock rather than stacking the effect",
+		game.items.remaining(ITEM_RUNNING_SHOES) > before and player.speed_factor == RUNNING_SHOES_FACTOR);
+	game.items.clear_effects();
+	check("and everything goes back to normal when they wear off",
+		player.speed_factor == 1.0 and player.target_appeal == 1.0 and player.luck == 1.0);
+
+	println("--- the demonic scroll ---");
+	check("reading it raises the aura", equip(game, ITEM_DEMONIC_SCROLL) and game.aura_radius == DEMONIC_SCROLL_RADIUS);
+	check("which covers the ground beside you", game.inside_aura(ORIGIN_X + 1, ORIGIN_Y, ORIGIN_Z));
+	check("and not the ground beyond it", !game.inside_aura(ORIGIN_X + DEMONIC_SCROLL_RADIUS + 2, ORIGIN_Y, ORIGIN_Z));
+	game.zombies.resize(0);
+	fh_zombie@ pushed = place(game, ORIGIN_X, ORIGIN_Y + 2, ORIGIN_Z, game.calculate_hp(1));
+	uint64 started = ticks();
+	while (ticks() - started < 6000) {
+		wait(5);
+		audio.loop();
+		pushed.loop();
+		if (get_3d_distance(player.x, player.y, player.z, pushed.x, pushed.y, pushed.z) >= DEMONIC_SCROLL_RADIUS) break;
+	}
+	double ended_at = get_3d_distance(player.x, player.y, player.z, pushed.x, pushed.y, pushed.z);
+	println("  it started two tiles away and finished " + fh_number(ended_at, 1));
+	check("a body caught inside the aura is walked back out of it", ended_at >= DEMONIC_SCROLL_RADIUS);
+	check("and it is still alive, because an aura is not a weapon", !pushed.dead);
+	game.items.clear_effects();
+	check("the aura goes down with it", game.aura_radius == 0);
+	game.zombies.resize(0);
+
+	println("--- the noisemaker ---");
+	check("winding it up drops it at your feet", equip(game, ITEM_NOISEMAKER) and game.items.decoy_running);
+	map_decoy@ toy = null;
+	for (uint i = 0; i < map.objects.length(); i++) {
+		map_decoy@ d = cast<map_decoy>(map.objects[i]);
+		if (@d != null) @toy = d;
+	}
+	check("and it is a thing standing in the map", @toy != null);
+	if (@toy == null) {
+		report();
+		return;
+	}
+	check("close by it is far more interesting than a person", toy.appeal_bonus(2) > 0.15);
+	check("but not from the other side of the map", toy.appeal_bonus(DECOY_PULL_RADIUS + 1) == 0);
+	check("an ordinary barricade offers nothing of the kind", plain_window_bonus() == 0);
+	check("and the floor it was dropped on is still the floor", !map.is_unwalkable(ORIGIN_X, ORIGIN_Y, ORIGIN_Z));
+
+	// Out of the way, so that what the zombie goes for is a decision about the
+	// toy rather than about whoever is standing next to it.
+	player.move(0, -8, 0, false);
+	fh_zombie@ drawn = place(game, ORIGIN_X + 1, ORIGIN_Y, ORIGIN_Z, game.calculate_hp(1));
+	drawn.clear_target();
+	drawn.find_target();
+	check("a zombie beside it goes for the toy and not for you",
+		@drawn.target_barricade is @toy and @drawn.target_person == null);
+	double toy_hp = toy.hp;
+	started = ticks();
+	while (ticks() - started < 6000) {
+		wait(5);
+		audio.loop();
+		drawn.loop();
+		if (toy.hp < toy_hp) break;
+	}
+	check("and hits it", toy.hp < toy_hp);
+	toy.on_hit(toy.hp + 1);
+	check("until it breaks", toy.finished and toy.open);
+	check("after which nothing is interested in it any more", toy.appeal_bonus(1) == 0);
+	game.items.loop();
+	check("and it is taken out of the map", !map_has_decoy());
+	game.zombies.resize(0);
+	player.move(ORIGIN_X, ORIGIN_Y, ORIGIN_Z, false);
+
+	println("--- loot from the dead ---");
+	game.items.clear_ground();
+	int drops = 0;
+	for (int i = 0; i < 400 and drops == 0; i++) {
+		game.items.on_zombie_killed(ORIGIN_X + 2, ORIGIN_Y + 2, ORIGIN_Z);
+		if (game.items.ground_count > 0) drops++;
+		game.items.clear_ground();
+	}
+	check("a dead zombie sometimes leaves something behind", drops > 0);
+	for (uint i = 0; i < MAX_GROUND_LOOT + 3; i++) game.items.drop_at(ITEM_FIRST_AID_KIT, ORIGIN_X + int(i) + 2, ORIGIN_Y + 4, ORIGIN_Z);
+	check("but the field never holds more than " + MAX_GROUND_LOOT, game.items.ground_count == MAX_GROUND_LOOT);
+	game.items.clear_ground();
+
+	println("--- the map's own drop points ---");
+	check("offline.map says where supply drops belong", map.loot_spawns.length() > 0);
+	int standable = 0;
+	for (uint i = 0; i < map.loot_spawns.length(); i++) {
+		vector c = map.loot_spawns[i].area.centre;
+		if (!map.is_unwalkable(c.x, c.y, c.z)) standable++;
+	}
+	check("and every one of them is somewhere a person could stand", standable == int(map.loot_spawns.length()));
+
+	report();
+}
+
+/* The bonus an ordinary barricade offers, which should be none: the noisemaker's
+ * pull is the only thing that overrides a zombie's own scoring. */
+double plain_window_bonus() {
+	for (uint i = 0; i < map.objects.length(); i++) {
+		map_window@ w = cast<map_window>(map.objects[i]);
+		if (@w == null) continue;
+		map_decoy@ d = cast<map_decoy>(w);
+		if (@d != null) continue;
+		return w.appeal_bonus(1);
+	}
+	return -1;
+}
+
+bool map_has_decoy() {
+	for (uint i = 0; i < map.objects.length(); i++) {
+		map_decoy@ d = cast<map_decoy>(map.objects[i]);
+		if (@d != null) return true;
+	}
+	return false;
+}
+
+void report() {
+	println("");
+	if (failures == 0) println("ALL CHECKS PASSED");
+	else println("" + failures + " CHECK(S) FAILED");
+}

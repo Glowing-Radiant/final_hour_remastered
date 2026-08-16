@@ -1,0 +1,135 @@
+/* Lock tone test: does the tick agree with the trigger?
+ *
+ * The target lock tone is only worth having if it is never wrong, and the way
+ * it is never wrong is that it asks fh_game the same question the bullet does.
+ * So the checks below are all about line_of_fire, which both go through: it has
+ * to find what a shot would hit, refuse to find what a shot would miss, and stop
+ * at exactly the things a shot stops at.
+ *
+ * The last check fires for real and confirms that the thing the tone would have
+ * been ticking about is the thing that took the damage.
+ */
+
+#include "fh_math.nvgt"
+#include "fh_audio.nvgt"
+#include "fh_map.nvgt"
+#include "fh_map_loader.nvgt"
+#include "fh_objects.nvgt"
+#include "fh_weapons.nvgt"
+#include "fh_entity.nvgt"
+#include "fh_astar.nvgt"
+#include "fh_zombie.nvgt"
+#include "fh_game.nvgt"
+#include "fh_camera.nvgt"
+#include "fh_buffer.nvgt"
+
+sound_manager audio;
+weapon_library weapons;
+buffer_set buffers;
+world_map@ map;
+int failures = 0;
+
+/* The open dirt track south of the building: room to line a shot up in, and a
+ * building wall a known distance to the north of it. */
+const double ORIGIN_X = 0;
+const double ORIGIN_Y = -20;
+const double ORIGIN_Z = 0;
+
+void check(const string&in what, bool ok) {
+	println((ok ? "  ok   " : "  FAIL ") + what);
+	if (!ok) failures++;
+}
+
+fh_zombie@ place(fh_game@ game, double x, double y, double z) {
+	fh_zombie zed;
+	zed.configure(map, audio, "target");
+	@zed.game = game;
+	zed.setup(x, y, z, game.calculate_hp(1), 30);
+	game.zombies.insert_last(zed);
+	return zed;
+}
+
+void main() {
+	if (!directory_exists("data")) chdir("..");
+	show_window("Final Hour lock tone test");
+	audio.init(false);
+	audio.set_category_volume(CAT_MUSIC, 0);
+	audio.set_category_volume(CAT_AMBIENCE, 0);
+	weapons.load_all(audio);
+
+	map_loader loader;
+	@map = loader.load("maps/offline.map", audio);
+	if (@map == null) {
+		println("MAP LOAD FAILED: " + loader.error);
+		return;
+	}
+
+	fh_player player;
+	player.configure(map, audio, "you");
+	fh_camera camera;
+	camera.configure(map, audio);
+	fh_game game;
+	game.configure(map, audio, weapons, player, buffers);
+	camera.set_focus(player);
+	game.start();
+	game.zombies.resize(0);
+	player.move(ORIGIN_X, ORIGIN_Y, ORIGIN_Z, false);
+	player.face(0, 0, 0);
+
+	println("--- the tones themselves ---");
+	check("there is a sound for acquiring one", audio.exists("ui/lock/acquire.ogg"));
+	check("a sound for holding it", audio.exists("ui/lock/tick.ogg"));
+	check("and a sound for losing it", audio.exists("ui/lock/lost.ogg"));
+
+	println("--- what the line of fire finds ---");
+	double distance = 0;
+	check("nothing in front of you is nothing to lock on to", @game.line_of_fire(player, 10, 0, 0, distance) == null);
+
+	fh_zombie@ ahead = place(game, ORIGIN_X, ORIGIN_Y + 3, ORIGIN_Z);
+	fh_zombie@ found = game.line_of_fire(player, 10, 0, 0, distance);
+	check("a zombie straight ahead is found", @found is @ahead);
+	check("and how far away it is comes back with it", abs(distance - 3) < 0.01);
+
+	check("one off to the side is not", @game.line_of_fire(player, 10, 90, 0, distance) == null);
+	check("nor is one behind you", @game.line_of_fire(player, 10, 180, 0, distance) == null);
+	check("nor one past the end of the weapon's reach", @game.line_of_fire(player, 2, 0, 0, distance) == null);
+	check("and pitching off it loses it", @game.line_of_fire(player, 10, 0, 60, distance) == null);
+	game.zombies.resize(0);
+
+	println("--- what stops it ---");
+	// The south wall of the building runs along y = -12, eight tiles north of
+	// the origin, so a zombie inside the building is behind it.
+	check("the building's south wall is where this test thinks it is", map.is_wall(ORIGIN_X, -12, ORIGIN_Z));
+	fh_zombie@ indoors = place(game, ORIGIN_X, -10, ORIGIN_Z);
+	check("a zombie through a wall does not lock", @game.line_of_fire(player, 20, 0, 0, distance) == null);
+	check("even though it is well inside the range", get_2d_distance(player.x, player.y, indoors.x, indoors.y) < 20);
+	game.zombies.resize(0);
+
+	println("--- the nearest one wins ---");
+	fh_zombie@ near = place(game, ORIGIN_X, ORIGIN_Y + 2, ORIGIN_Z);
+	fh_zombie@ far = place(game, ORIGIN_X, ORIGIN_Y + 5, ORIGIN_Z);
+	check("with two in a row it is the near one that is locked", @game.line_of_fire(player, 10, 0, 0, distance) is @near);
+	// And once the near one is out of the way, the far one is what a shot would
+	// hit, which is what the tone has to switch to.
+	near.x = ORIGIN_X + 4;
+	check("and the one behind it once that is out of the way", @game.line_of_fire(player, 10, 0, 0, distance) is @far);
+	game.zombies.resize(0);
+
+	println("--- the tone and the trigger agree ---");
+	fh_zombie@ shot = place(game, ORIGIN_X, ORIGIN_Y + 3, ORIGIN_Z);
+	fh_weapon@ w = player.active_weapon;
+	check("there is a weapon in hand to check against", @w != null);
+	if (@w != null) {
+		fh_zombie@ locked = game.line_of_fire(player, w.range, player.hfacing, player.vfacing, distance);
+		check("the tone would be ticking about this one", @locked is @shot);
+		double before = shot.hp;
+		w.fire_clock.force(100000);
+		w.ammo = w.max_ammo;
+		game.fire(false);
+		check("and it is the one the round arrives at", shot.hp < before);
+	}
+
+	println("");
+	if (failures == 0) println("ALL CHECKS PASSED");
+	else println("" + failures + " CHECK(S) FAILED");
+}

@@ -60,6 +60,15 @@
 
 		<playerSpawn bounds="4 8 -14 -10 0 0"/>
 
+		<!-- Where supply drops land. Two of them are out on the sand with the
+			water behind you, which is the worst place on this map to be caught
+			standing still. -->
+		<lootSpawn bounds="-13 -11 -20 -12 0 0"/>
+		<lootSpawn bounds="-13 -11 12 20 0 0"/>
+		<lootSpawn bounds="28 33 -16 16 0 0"/>
+		<lootSpawn bounds="-4 4 22 30 0 0"/>
+		<lootSpawn bounds="12 22 4 14 0 0"/>
+
 		<!-- Wall buys. The depot's long south room is where you spend the early
 			rounds, so it carries the volume weapons; the office behind the door
 			holds the machine gun. -->

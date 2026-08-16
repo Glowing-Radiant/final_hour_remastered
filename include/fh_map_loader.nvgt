@@ -314,6 +314,14 @@ class map_loader {
 			m.objects.insert_last(s);
 			return;
 		}
+		if (tag == "lootspawn") {
+			map_spawn s;
+			s.area = area;
+			s.name = node.attr("name", id.is_empty() ? cls : id);
+			s.active = node.attr_bool("active", true);
+			m.loot_spawns.insert_last(s);
+			return;
+		}
 		if (tag == "survivor") {
 			map_spawn s;
 			s.area = area;

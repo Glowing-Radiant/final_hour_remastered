@@ -41,7 +41,10 @@ const string[] FH_SAMPLED_SOUNDS = {
 	"foley/fall/start.ogg", "foley/turn/stop.ogg", "foley/run/start.ogg",
 	"powerups/maxammo/get.ogg", "powerups/instakill/end.ogg",
 	"walls/wallwood.ogg", "ambience/wind1.ogg", "music/3.ogg",
-	"camera/wall.ogg", "death/heartbeat.ogg", "power/flip.ogg", "wallbuy/grab.ogg"
+	"camera/wall.ogg", "death/heartbeat.ogg", "power/flip.ogg", "wallbuy/grab.ogg",
+	"items/loot/beacon.ogg", "items/loot/pickup.ogg", "items/loot/spawn.ogg", "items/loot/expire.ogg",
+	"items/demonic_scroll/struggle", "items/noisemaker/loop.ogg", "items/gas_mask/loop.ogg",
+	"ui/lock/acquire.ogg", "ui/lock/tick.ogg", "ui/lock/lost.ogg"
 };
 
 class fh_selfcheck {
@@ -97,6 +100,17 @@ class fh_selfcheck {
 			}
 			check(character_display_name(FH_CHARACTER_IDS[c]) + " has all " + vocal.length() + " kinds of line", absent == 0);
 		}
+
+		println("--- strategic items ---");
+		int itemless = 0;
+		for (uint i = 0; i < FH_ITEM_IDS.length(); i++) {
+			// Every item has to be findable and usable, and both of those are a
+			// sound: one for it arriving in the bag, one for using it.
+			if (audio.exists("items/" + FH_ITEM_IDS[i] + "/get.ogg") and audio.exists("items/" + FH_ITEM_IDS[i] + "/use.ogg")) continue;
+			println("  FAIL " + FH_ITEM_IDS[i] + " is missing a get or use sound");
+			itemless++;
+		}
+		check("all " + FH_ITEM_IDS.length() + " items have their sounds", itemless == 0);
 
 		println("--- weapon definitions ---");
 		check("definitions loaded (" + weapons.names.length() + ")", weapons.names.length() >= 20);

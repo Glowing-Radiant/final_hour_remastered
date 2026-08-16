@@ -132,6 +132,15 @@ class map_window : map_object {
 		return open;
 	}
 
+	/* How much more interesting than its distance and health alone this is to
+	 * something choosing a target. Zero for a barricade, which is only worth
+	 * going for when it is between a zombie and a person. The noisemaker's decoy
+	 * in fh_items.nvgt is a map_window with this overridden, which is the whole
+	 * of how a wind up toy pulls a horde off you; see fh_zombie::find_target. */
+	double appeal_bonus(double distance) const {
+		return 0;
+	}
+
 	void on_hit(double damage) {
 		if (open) return;
 		play_here("entities/window/damage");

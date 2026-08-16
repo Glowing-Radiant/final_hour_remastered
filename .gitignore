@@ -1,0 +1,26 @@
+# Build output.
+#
+# `nvgt -c -I include final_hour.nvgt` writes both of these: a staging folder it
+# assembles the product in, and the zip it packages that folder into. The zip is
+# around 120 MB because the whole sound set travels inside it, which is over
+# GitHub's 100 MB per file limit as well as being derived from what is already
+# here. The staging folder is a second copy of data/, maps/ and weapons/ next to
+# a 50 MB phonon.dll, for the same reason.
+#
+# Anyone can rebuild both from a checkout; see the README.
+/final_hour.zip
+/final_hour/
+
+# The player's own files. These normally live in the profile directory - see
+# include/fh_paths.nvgt - but a portable copy installed somewhere it cannot write
+# falls back to keeping them next to the game, so a checkout that has been played
+# in will have them.
+/options.json
+/keyconfig.json
+/final_hour_messages.txt
+
+# Editor and operating system leavings.
+Thumbs.db
+desktop.ini
+.DS_Store
+*.sfk

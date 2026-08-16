@@ -38,6 +38,10 @@ class options_store {
 	private void set_defaults() {
 		values.set("hrtf", "1");
 		values.set("sonar", "0");
+		// The tick that tells you your line of fire is on something. On by
+		// default: it says nothing the trigger would not have told you a moment
+		// later, and it costs a round to find out the other way.
+		values.set("lock_tone", "1");
 		values.set("stream_ambience", "0");
 		values.set("announce_zones", "1");
 		values.set("speak_on_turn", "1");
