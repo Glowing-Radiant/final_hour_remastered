@@ -122,8 +122,10 @@ The figures are recorded here because the inconsistency is real and worth knowin
 about. If it ever wants addressing, the honest fix is to trim the groups that
 exceed full scale rather than to amplify the rest.
 
-`data/` is the sound set from the python client, unchanged. `weapons/*.json` are
-the server's weapon definitions, unchanged, so balance edits there carry over.
+`data/` is the sound set from the python client, unchanged apart from the
+thirty-odd files added for the strategic items and the target lock tone; those are
+listed under [Licence](#licence). `weapons/*.json` are the server's weapon
+definitions, unchanged, so balance edits there carry over.
 `default_keyconfig.json` is the client's, unchanged: NVGT's `get_key_code`
 happens to accept exactly the key names that file already uses.
 
@@ -823,3 +825,35 @@ handles them — and NVGT has the networking primitives to speak it. The work is
 4. The pieces that only mean something with company: chat and map chat, the
    who-is-online list, teammate coordinates on alt with the number keys, reviving
    a downed team mate, and voice chat.
+
+## Licence
+
+The port itself — everything in `include/`, `tests/`, `final_hour.nvgt`, the maps
+written for it and this README — is released into the public domain under the
+Unlicense. See `LICENSE`.
+
+That dedication covers the work that is mine to give away, and it is worth being
+plain about what that leaves out, because a repository that ships a whole game's
+audio cannot honestly claim all of it:
+
+- **`data/`, `weapons/*.json` and `default_keyconfig.json`** come from
+  final-hour-client-public and final-hour-server-public. They are the original
+  game's assets, carried over so the port sounds and plays like the thing it is a
+  port of. Whatever terms they arrived under still apply; the Unlicense here does
+  not relicense them.
+- **The sounds added for the items and the lock tone** were drawn from existing
+  sound libraries rather than recorded for this project, and are used here on the
+  same footing as the rest of the sound set:
+
+  | Used for | Taken from |
+  | --- | --- |
+  | Gas mask on, off and breathing; rabbit's foot | *tk sounds* |
+  | Loot beacon, pickup, boots, medical kit, whistle, bell, grenade pouch, break | *Survive the Wild* |
+  | Demonic scroll's aura loop, the four struggle bumps, its casting and dispel | *A Hero's Call* |
+  | The chattering teeth | a cartoon sound effects library |
+
+  The three `data/ui/lock/` tones are the exception: they are generated sine
+  blips with an envelope on them, made for this port, and carry no history.
+
+If you intend to distribute a build rather than play one, the assets are the part
+to check, not the code.
